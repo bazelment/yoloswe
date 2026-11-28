@@ -1378,7 +1378,12 @@ case "$op" in
   [ -n "${listing:-}" ] || { echo "terminal=$state"; exit; }
   scr=$(mktemp)
   sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
-  remote=$(sw_lane_origin_head "$RUN" "$lane" 2>/dev/null) || remote=unknown
+  remote=unknown
+  branch=$(sw_lane "$RUN" "$lane" branch 2>/dev/null) || branch=
+  if [ -n "$branch" ]; then
+    remote=$(sw_lane_gh "$RUN" "$lane" api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
+    [ -n "$remote" ] || remote=unknown
+  fi
   echo "terminal=$state remote=${remote:-unknown}"
   echo "busy=unknown"
   rep=no; [ ! -s "$RUN/reports/$lane.$phase.r$round.md" ] || rep=yes

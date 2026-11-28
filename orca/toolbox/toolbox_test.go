@@ -1114,7 +1114,7 @@ func TestNebulaSwarmShadowReads(t *testing.T) {
 	intent := t.TempDir()
 	for command, want := range map[string]string{
 		"task working pr":           "7\n",
-		"check working":             "lane working status=running terminal=working remote=unknown\nbusy=unknown\nphase=review agent=working",
+		"check working":             "lane working status=running terminal=working remote=abc123\nbusy=unknown\nphase=review agent=working",
 		"state working":             "working\n",
 		"report-word working HEAD":  "abc123\n",
 		"head-checks working":       "PR #7 checks passed at abc123\n",
@@ -1134,6 +1134,51 @@ func TestNebulaSwarmShadowReads(t *testing.T) {
 				t.Fatalf("out=%q err=%v, want %q", out, err, want)
 			}
 		})
+	}
+}
+
+func TestNebulaSwarmCheckDoesNotExecInLane(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`sw_lane_origin_head() { sw_lane_exec nb "$1" "$2" -- git ls-remote origin refs/heads/foo; }
+sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; sw_nb code exec "$@"; }
+`)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, dir, scripts, "check", "working")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "remote=abc123") || strings.Contains(skillCalls(t, calls), "code exec") {
+		t.Fatalf("check=%q calls=%q", out, skillCalls(t, calls))
+	}
+}
+
+func TestNebulaSwarmCheckRemoteReadFailureIsUnknown(t *testing.T) {
+	t.Parallel()
+	dir, scripts, _ := nebulaFixture(t)
+	f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`sw_lane_gh() { return 1; }
+`)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, dir, scripts, "check", "working")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "remote=unknown") {
+		t.Fatalf("check=%q", out)
 	}
 }
 
@@ -1297,14 +1342,15 @@ func nebulaFixture(t *testing.T) (dir, skill, calls string) {
 	t.Helper()
 	dir, skill = t.TempDir(), t.TempDir()
 	calls = filepath.Join(skill, "calls")
-	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
+	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","branch":"swarm-lane/run/working","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
 	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
 SW_REPO_CONFIG=${SW_REPO_CONFIG:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/repo-config.sh}
 SW_CAPTURE=${SW_CAPTURE:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/capture.sh}
-sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; else return 2; fi; }
+sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; elif [ "$1 $2" = 'code exec' ]; then echo 'code exec' >> "$CALLS"; return 99; else return 2; fi; }
+sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; return 99; }
 sw_lane() { /usr/bin/env python3 -c 'import json,sys
 s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
-sw_lane_gh() { echo cached-slug > "$1/.repo-slug"; shift 2; case "$1 $2" in "pr view") echo "READ $*" >> "$CALLS" ;; *) echo "WRITE $*" >> "$CALLS"; return 99 ;; esac; cat "$(dirname "$CALLS")/view.json"; }
+sw_lane_gh() { echo cached-slug > "$1/.repo-slug"; shift 2; if [ "$1" = api ]; then echo "READ $*" >> "$CALLS"; echo abc123; return 0; fi; case "$1 $2" in "pr view") echo "READ $*" >> "$CALLS" ;; *) echo "WRITE $*" >> "$CALLS"; return 99 ;; esac; cat "$(dirname "$CALLS")/view.json"; }
 sw_pr() { echo WRITE sw_pr >> "$CALLS"; return 99; }
 sw_verdict() { echo WRITE sw_verdict >> "$CALLS"; return 99; }
 sw_merge() { echo WRITE sw_merge >> "$CALLS"; return 99; }
