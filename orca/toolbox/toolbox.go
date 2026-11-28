@@ -31,6 +31,7 @@ var (
 //nolint:govet // CLI options are grouped by parse concern.
 type options struct {
 	dir, intent, skill, key, reason, accept, phase, brief, dependsOn string
+	preflight, preflightDetail                                       string
 	acceptProvided                                                   bool
 	shadow                                                           bool
 	timeout                                                          time.Duration
@@ -99,7 +100,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New("orca: toolbox command required")
 	}
 	cmd := args[0]
-	o, rest, err := parse(args[1:])
+	o, rest, err := parse(args[1:], cmd == "lane-gh")
 	if err != nil {
 		return err
 	}
@@ -252,13 +253,13 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		if o.acceptProvided {
 			// Acceptance preflight remains read-only. The live mutation repeats
 			// these exact-head checks under the receipt lock before rewriting review.
-			head, err := skill(ctx, o, "accept-review-check", t, "")
+			head, err := prPreflight(ctx, &o, "accept-review-check", t, "")
 			if err != nil {
 				return refuse("PR #%d has no review PASS at its head: %v", t.PR, err)
 			}
 			return mutate(ctx, o, cmd, t, head, out)
 		}
-		head, err := skill(ctx, o, op, t, text)
+		head, err := prPreflight(ctx, &o, op, t, text)
 		if err != nil {
 			return refuse("PR #%d has no review PASS at its head: %v", t.PR, err)
 		}
@@ -287,7 +288,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			// Shadow runs perform the same live read-only readiness checks, but
 			// never invoke the skill's gh pr ready mutation.  The mutation path
 			// below records the intent in the shadow ledger instead.
-			if _, err := skill(ctx, o, "ready-check", t, t.PRHead); err != nil {
+			if _, err := prPreflight(ctx, &o, "ready-check", t, t.PRHead); err != nil {
 				return refuse("PR #%d is not ready at %s: %v", t.PR, t.PRHead, err)
 			}
 			if tasks, err = loadFor(o); err != nil {
@@ -305,7 +306,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			// draft: only the explicit pr ready action may promote it.
 			readyOp = "merge-check"
 		}
-		if _, err := skill(ctx, o, readyOp, t, t.PRHead); err != nil {
+		if _, err := prPreflight(ctx, &o, readyOp, t, t.PRHead); err != nil {
 			return refuse("PR #%d is not ready at %s: %v", t.PR, t.PRHead, err)
 		}
 		// ready records the head it passed: the approved head or its base-only update.
@@ -323,6 +324,33 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return mutate(ctx, o, cmd, t, t.PRHead, out)
 	}
 	return fmt.Errorf("orca: unknown toolbox command %q", cmd)
+}
+
+// A shadow move remains observable even when its read-only preflight is unavailable
+// or fails. Legacy and live commands retain their refusal behavior.
+func prPreflight(ctx context.Context, o *options, op string, t *task, text string) (string, error) {
+	if !o.shadow || !isNebulaSwarmRun(o.dir) {
+		return skill(ctx, *o, op, t, text)
+	}
+	sw, kind, err := skillBackend(ctx, o.skill, o.dir)
+	result := ""
+	if err == nil {
+		if kind == nebulaSwarmSkill {
+			result, err = nebulaSkill(ctx, *o, sw, op, t, text)
+		} else {
+			err = errors.New("nebula-swarm read-only preflight requires the current skill")
+		}
+	}
+	o.preflight = "passed"
+	if err != nil {
+		o.preflight, o.preflightDetail = "unknown", err.Error()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+			o.preflight = "failed"
+		}
+		return cmp.Or(text, t.PRHead), nil
+	}
+	return result, nil
 }
 
 func isWriteCommand(cmd string) bool {
@@ -353,8 +381,8 @@ func readOnlyGH(args []string) bool {
 	return false
 }
 
-// parse accepts flags anywhere among the positional arguments.
-func parse(args []string) (options, []string, error) {
+// parse accepts flags anywhere, or only before the lane for passthrough commands.
+func parse(args []string, passthrough bool) (options, []string, error) {
 	o := options{}
 	fs := flag.NewFlagSet("orca", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -378,6 +406,10 @@ func parse(args []string) (options, []string, error) {
 			break
 		}
 		rest, args = append(rest, args[0]), args[1:]
+		if passthrough {
+			rest = append(rest, args...)
+			break
+		}
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "accept" {
@@ -814,8 +846,8 @@ func mutate(ctx context.Context, o options, op string, t *task, text string, out
 	}
 	result := "shadow: recorded"
 	if o.shadow {
-		err = recordIntent(dir, op, t, text, o.key)
-		if err == nil && t.ID != "run" && (op == "lane.start" || op == "lane.hold" || op == "pr.approve") {
+		err = recordIntent(dir, op, t, text, o)
+		if err == nil && t.ID != "run" && (op == "lane.start" || op == "lane.hold" || op == "pr.approve" && o.preflight != "failed") {
 			err = recordOverlay(o, op, t, text)
 		}
 	} else {
@@ -823,6 +855,9 @@ func mutate(ctx context.Context, o options, op string, t *task, text string, out
 	}
 	if err == nil && o.shadow && op == "pr.ready" {
 		result = fmt.Sprintf("PR #%d would mark ready at %s", t.PR, text)
+	}
+	if err == nil && o.preflight != "" && o.preflight != "passed" {
+		result += "; preflight " + o.preflight + ": " + o.preflightDetail
 	}
 	if err == nil {
 		done := "done\n" + fingerprint
@@ -860,15 +895,19 @@ func rerunPreflightRefusal(err error) bool {
 
 // recordIntent appends a shadow action in the adopt.Action shape that the
 // shadow reports and host-diff scorer read.
-func recordIntent(dir, op string, t *task, text, key string) error {
+func recordIntent(dir, op string, t *task, text string, o options) error {
 	id := "shadow-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	reason := "dispatcher toolbox shadow intent"
 	if op == "pr.ready" {
 		reason = "would mark ready"
 	}
+	arguments := map[string]string{"action_key": o.key, "text": text, "phase": t.Phase, "terminal_id": t.NebulaTerminal}
+	if o.preflight != "" {
+		arguments["preflight"], arguments["preflight_detail"] = o.preflight, o.preflightDetail
+	}
 	b, err := json.Marshal(map[string]any{
 		"time": time.Now().UTC().Format(time.RFC3339Nano), "lane": t.ID, "action": op,
-		"arguments":   map[string]string{"action_key": key, "text": text, "phase": t.Phase, "terminal_id": t.NebulaTerminal},
+		"arguments":   arguments,
 		"decision_id": id, "event_id": id, "reason": reason,
 	})
 	if err != nil {
@@ -1221,24 +1260,38 @@ func skillScripts(dir string) string {
 
 func isNebulaSwarmRun(dir string) bool {
 	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	if err != nil {
-		return false
+	return err == nil && IsNebulaSwarmLedger(dir, raw)
+}
+
+// IsNebulaSwarmLedger recognizes the run format for adoption and toolbox routing.
+func IsNebulaSwarmLedger(dir string, ledgerJSON []byte) bool {
+	var probe struct {
+		Config map[string]json.RawMessage   `json:"config"`
+		Tasks  []map[string]json.RawMessage `json:"tasks"`
 	}
-	var state struct {
-		Tasks []map[string]json.RawMessage `json:"tasks"`
-	}
-	if json.Unmarshal(raw, &state) != nil {
-		return false
-	}
-	for _, t := range state.Tasks {
-		if _, ok := t["terminals"]; ok {
+	if json.Unmarshal(ledgerJSON, &probe) == nil {
+		if _, ok := probe.Config["orchestrator_session_id"]; ok {
 			return true
 		}
-		if _, ok := t["session_id"]; ok {
-			return true
+		legacy := false
+		for _, t := range probe.Tasks {
+			if _, ok := t["terminals"]; ok {
+				return true
+			}
+			if _, ok := t["session_id"]; ok {
+				return true
+			}
+			for _, key := range []string{"nebula_session", "nebula_terminal", "sessions"} {
+				if _, ok := t[key]; ok {
+					legacy = true
+				}
+			}
+		}
+		if legacy {
+			return false
 		}
 	}
-	return false
+	return filepath.Base(filepath.Dir(dir)) != "subagent-swarm" && isFile(filepath.Join(dir, "EVENTS"))
 }
 
 func nebulaSkillCandidates() []string {
@@ -1298,6 +1351,19 @@ run=$RUN
 export RUN=$run
 . "$sw/swarm_nebula.sh"
 care='` + terminalCare + `'
+case "$op" in approval|accept-review-check|ready-check|merge-check)
+  # Read helpers may cache a repo slug or emit advisory events. Confine those
+  # incidental writes to scratch, leaving every host and mirror file intact.
+  preflight_run=$(mktemp -d); trap 'rm -rf "$preflight_run"' EXIT
+  cp "$RUN/state.json" "$preflight_run/state.json"
+  mkdir "$preflight_run/reports"
+  report="reports/$lane.review.r$round.md"
+  [ ! -f "$RUN/$report" ] || cp "$RUN/$report" "$preflight_run/$report"
+  for cache in "$RUN"/.repo-slug*; do
+    [ ! -f "$cache" ] || cp "$cache" "$preflight_run/"
+  done
+  export RUN=$preflight_run ;;
+esac
 case "$op" in
  state|check)
   if type sw_nb >/dev/null 2>&1; then
@@ -1327,6 +1393,56 @@ PY
  lane-gh)
   mapfile -d '' -t gh_args < <(python3 -c 'import json,sys; sys.stdout.write("\0".join(json.loads(sys.argv[1]))+"\0")' "$text")
   sw_lane_gh "$RUN" "$lane" "${gh_args[@]}" ;;
+ approval|accept-review-check)
+  pr=$(sw_lane "$RUN" "$lane" pr) || exit 2
+  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,statusCheckRollup) || exit 2
+  head=$(python3 - "$RUN/reports/$lane.review.r$round.md" "$op" "$view" <<'PYREVIEW'
+import json, pathlib, re, sys
+report, op, view = sys.argv[1:]
+try:
+    lines = pathlib.Path(report).read_text().splitlines()
+    live = json.loads(view)['headRefOid']
+except (OSError, ValueError, KeyError) as e:
+    print('review preflight unavailable: ' + str(e)); sys.exit(2)
+fields = dict(line.split(':', 1) for line in lines if ':' in line)
+head = fields.get('HEAD', '').strip()
+verdict = fields.get('Verdict', '').strip() or {'done': 'pass', 'needs-swe': 'needs-swe'}.get(fields.get('Outcome', '').strip(), '')
+if not verdict or 'GITHUB_REVIEW_RESULT:' in lines:
+    print('review verdict requires an unsupported report contract'); sys.exit(2)
+if not live or not head:
+    print('review or live PR HEAD is unavailable'); sys.exit(2)
+if head != live:
+    print('review HEAD does not match live PR head'); sys.exit(3)
+if op == 'accept-review-check':
+    text = '\n'.join(lines)
+    named = bool(re.search(r'^Breaks:\s*\S|^\s*- Finding: (block|followup)\b', text, re.M))
+    if verdict not in ('needs-swe', 'needs-changes') or not named or not re.fullmatch('[0-9a-fA-F]{40}', head):
+        print('acceptance needs a named review finding and a full exact HEAD'); sys.exit(3)
+elif verdict != 'pass':
+    print('review Verdict is ' + verdict); sys.exit(3)
+print(head)
+PYREVIEW
+  ) || { rc=$?; echo "$head" >&2; exit "$rc"; }
+  if [ "$op" = accept-review-check ]; then
+    head_check_guard "$(jq -c '.statusCheckRollup // []' <<<"$view")" "$head" "$RUN/EVENTS" || { rc=$?; [ "$rc" != 1 ] || exit 3; exit 2; }
+  fi
+  echo "$head" ;;
+ ready-check|merge-check)
+  pr=$(sw_lane "$RUN" "$lane" pr) || exit 2
+  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,state,isDraft,statusCheckRollup) || exit 2
+  live=$(jq -r '.headRefOid // empty' <<<"$view")
+  [ -n "$live" ] || { echo "PR head is unreadable" >&2; exit 2; }
+  [ -n "$text" ] && [ "$live" = "$text" ] || { echo "PR head $live does not match approved head $text" >&2; exit 3; }
+  state=$(jq -r '.state // "unknown"' <<<"$view")
+  [ "$state" != unknown ] || { echo "PR state is unknown" >&2; exit 2; }
+  [ "$state" = OPEN ] || { echo "PR is not open" >&2; exit 3; }
+  if [ "$op" = merge-check ]; then
+    draft=$(jq -r '.isDraft' <<<"$view")
+    [ "$draft" != null ] || { echo "PR draft state is unknown" >&2; exit 2; }
+    [ "$draft" = false ] || { echo "PR is draft" >&2; exit 3; }
+  fi
+  head_check_guard "$(jq -c '.statusCheckRollup // []' <<<"$view")" "$text" "$RUN/EVENTS" || { rc=$?; [ "$rc" != 1 ] || exit 3; exit 2; }
+  echo "PR #$pr preflight passed at $text" ;;
  head-checks)
   pr=$(sw_lane "$RUN" "$lane" pr)
   head=$(sw_lane "$RUN" "$lane" pr_head)

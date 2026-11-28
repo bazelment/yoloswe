@@ -19,6 +19,7 @@ import (
 
 	"github.com/bazelment/yoloswe/orca/dispatcher"
 	"github.com/bazelment/yoloswe/orca/lane"
+	"github.com/bazelment/yoloswe/orca/toolbox"
 )
 
 // Run directory formats.
@@ -63,24 +64,7 @@ func DetectFormat(dir string) string {
 }
 
 func detectFormat(dir string, ledgerJSON []byte) string {
-	var probe struct {
-		Config map[string]json.RawMessage   `json:"config"`
-		Tasks  []map[string]json.RawMessage `json:"tasks"`
-	}
-	if json.Unmarshal(ledgerJSON, &probe) == nil {
-		if _, ok := probe.Config["orchestrator_session_id"]; ok {
-			return FormatNebulaSwarm
-		}
-		for _, t := range probe.Tasks {
-			if _, ok := t["terminals"]; ok {
-				return FormatNebulaSwarm
-			}
-			if _, ok := t["session_id"]; ok {
-				return FormatNebulaSwarm
-			}
-		}
-	}
-	if filepath.Base(filepath.Dir(dir)) != "subagent-swarm" && fileExists(filepath.Join(dir, "EVENTS")) {
+	if toolbox.IsNebulaSwarmLedger(dir, ledgerJSON) {
 		return FormatNebulaSwarm
 	}
 	return FormatSubagentSwarm
