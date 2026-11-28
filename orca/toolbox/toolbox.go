@@ -1378,7 +1378,34 @@ case "$op" in
   [ -n "${listing:-}" ] || { echo "terminal=$state"; exit; }
   scr=$(mktemp)
   sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
-  remote=$(sw_lane_origin_head "$RUN" "$lane" 2>/dev/null) || remote=unknown
+  remote=unknown
+  branch=$(sw_lane "$RUN" "$lane" branch 2>/dev/null) || branch=
+  repo_slug=$(python3 - "$RUN/.repo-slug" "$RUN/state.json" <<'PYSLUG'
+import json, pathlib, re, sys
+pat = re.compile(r'^[^/\s]+/[^/\s]+$')
+for name in sys.argv[1:]:
+    try:
+        value = pathlib.Path(name).read_text().strip()
+    except OSError:
+        continue
+    if name.endswith('state.json'):
+        try:
+            value = json.loads(value).get('config', {}).get('repo', '')
+        except (TypeError, ValueError):
+            value = ''
+    if pat.fullmatch(value):
+        print(value)
+        break
+PYSLUG
+  )
+  if [ -n "$branch" ] && [ -n "$repo_slug" ]; then
+    if type ghx >/dev/null 2>&1; then
+      remote=$(GH_REPO="$repo_slug" ghx api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
+    elif type gh >/dev/null 2>&1; then
+      remote=$(GH_REPO="$repo_slug" gh api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
+    fi
+    [ -n "$remote" ] || remote=unknown
+  fi
   echo "terminal=$state remote=${remote:-unknown}"
   echo "busy=unknown"
   rep=no; [ ! -s "$RUN/reports/$lane.$phase.r$round.md" ] || rep=yes
