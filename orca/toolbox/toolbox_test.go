@@ -879,6 +879,50 @@ func TestShadowSkillCallsStayInCopy(t *testing.T) {
 	}
 }
 
+func TestLaneStartPhaseBrief(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, request, brief string
+		refused                     bool
+	}{
+		{"swe", "swe", "swe", "working.swe.brief", false},
+		{"empty", "", "swe", "working.swe.brief", false},
+		{"empty-current", "", "", "working.swe.brief", true},
+		{"missing", "swe", "swe", "", true},
+		{"missing-empty", "", "swe", "", true},
+		{"escape", "swe", "swe", "escape", true},
+		{"escape-empty", "", "swe", "escape", true},
+		{"legacy-txt", "swe", "swe", "working.swe.brief.txt", false},
+		{"legacy-md", "swe", "swe", "briefs/working.swe.md", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, skill, _ := nebulaFixture(t)
+			writeRun(t, dir, "state.json", fmt.Sprintf(`{"tasks":[{"id":"working","status":"running","phase":%q,"session_id":"s1","terminals":{"swe":{"1":"t1"}}}]}`, tc.phase))
+			writeRun(t, skill, "swarm_nebula.sh", `sw_nb() { echo '{"terminals":[{"id":"t1","status":"exited"}]}'; }`)
+			if tc.brief == "escape" {
+				outside := t.TempDir()
+				writeRun(t, outside, "brief", "mission\n")
+				if err := os.Symlink(filepath.Join(outside, "brief"), filepath.Join(dir, "working.swe.brief")); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.brief != "" {
+				if err := os.MkdirAll(filepath.Join(dir, "briefs"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeRun(t, dir, tc.brief, "mission\n")
+			}
+			args := []string{"lane", "start", "working", "--shadow", "--intent-dir", t.TempDir()}
+			if tc.request != "" {
+				args = append(args, "--phase", tc.request)
+			}
+			_, err := run(t, dir, skill, args...)
+			if tc.refused && !errors.Is(err, ErrRefused) || !tc.refused && err != nil {
+				t.Fatalf("start: %v (refused=%v)", err, tc.refused)
+			}
+			t.Logf("start: %v", err)
+		})
+	}
+}
+
 // lane start gives a running lane whose current terminal is gone or idle a
 // fresh terminal for its current phase through the skill's spawn, with the
 // phase's stored brief; a lane whose terminal is alive is refused.
