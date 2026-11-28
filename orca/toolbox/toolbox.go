@@ -1344,12 +1344,12 @@ func skill(ctx context.Context, o options, op string, t *task, text string) (str
 // nebulaSkillOps contains only read adapters. The current skill exposes sw_*
 // functions from swarm_nebula.sh rather than the legacy snl_* functions;
 // writes are rejected by Run before this helper can be reached.
-const nebulaSkillOps = `set -eo pipefail
-sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; round=$9
+const nebulaSkillOps = `sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; round=$9
 run=$RUN
 [ ! -r "$RUN/env.sh" ] || . "$RUN/env.sh"
 export RUN=$run
 . "$sw/swarm_nebula.sh"
+set -eo pipefail
 care='` + terminalCare + `'
 case "$op" in task|report-word|head-checks|lane-gh|state|check|approval|accept-review-check|ready-check|merge-check)
   # Read helpers may cache a repo slug or emit advisory events. Confine those
