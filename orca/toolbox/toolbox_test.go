@@ -992,21 +992,52 @@ func TestNebulaSwarmShadowReads(t *testing.T) {
 	}
 }
 
+func TestNebulaSwarmShadowWritesRecordIntents(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "note", args: []string{"note", "shadow note"}},
+		{name: "lane.start", args: []string{"lane", "start", "funded"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			intent := t.TempDir()
+			args := append(append([]string{}, tc.args...), "--shadow", "--intent-dir", intent)
+			if out, err := run(t, dir, scripts, args...); err != nil || out != "shadow: recorded\n" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			if got := skillCalls(t, calls); got != "" {
+				t.Fatalf("shadow reached the skill: %q", got)
+			}
+			actions, err := os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+			if err != nil || !strings.Contains(string(actions), `"action":"`+tc.name+`"`) {
+				t.Fatalf("actions=%q err=%v", actions, err)
+			}
+			if tc.name == "lane.start" {
+				overlay, err := os.ReadFile(filepath.Join(intent, "ledger-overlay.json"))
+				if err != nil || !strings.Contains(string(overlay), `"funded"`) {
+					t.Fatalf("overlay=%q err=%v", overlay, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".orca-actions")); !os.IsNotExist(err) {
+				t.Fatalf("shadow wrote receipts into the run: %v", err)
+			}
+		})
+	}
+}
+
 func TestNebulaSwarmWritesRefusedBeforeScriptCall(t *testing.T) {
 	t.Parallel()
 	dir, scripts, calls := nebulaFixture(t)
-	for _, shadow := range []bool{false, true} {
-		for _, args := range [][]string{
-			{"note", "would write"}, {"ask", "would ask"},
-			{"lane", "start", "working"}, {"lane", "steer", "working", "go"}, {"lane", "stop", "working"}, {"lane", "hold", "working"},
-			{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"},
-		} {
-			if shadow {
-				args = append(args, "--shadow", "--intent-dir", t.TempDir())
-			}
-			if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
-				t.Errorf("%v: %v", args, err)
-			}
+	for _, args := range [][]string{
+		{"note", "would write"}, {"ask", "would ask"},
+		{"lane", "start", "working"}, {"lane", "steer", "working", "go"}, {"lane", "stop", "working"}, {"lane", "hold", "working"},
+		{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"},
+	} {
+		if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
+			t.Errorf("%v: %v", args, err)
 		}
 	}
 	if got := skillCalls(t, calls); got != "" {
@@ -1036,7 +1067,7 @@ func nebulaFixture(t *testing.T) (dir, skill, calls string) {
 	t.Helper()
 	dir, skill = t.TempDir(), t.TempDir()
 	calls = filepath.Join(skill, "calls")
-	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}}]}`
+	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
 	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
 sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; else return 2; fi; }
 sw_lane() { /usr/bin/env python3 -c 'import json,sys

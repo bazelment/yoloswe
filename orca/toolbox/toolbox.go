@@ -121,7 +121,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	// Refuse current-skill writes before validation, receipts or shadow intents.
-	if isWriteCommand(cmd) {
+	if isWriteCommand(cmd) && !o.shadow {
 		if isNebulaSwarmRun(o.dir) {
 			return refuse("%s: %s", cmd, nebulaSwarmWriteRefusal)
 		}
@@ -1300,9 +1300,14 @@ export RUN=$run
 care='` + terminalCare + `'
 case "$op" in
  state|check)
-  listing=$(sw_nb term list "$sid") || exit $?
-  state=$(python3 -c 'import json,sys; print(next((t.get("agentState") or "" for t in json.load(sys.stdin).get("terminals",[]) if t.get("id")==sys.argv[1]),""))' "$tid" <<<"$listing")
+  if type sw_nb >/dev/null 2>&1; then
+    listing=$(sw_nb term list "$sid") || exit $?
+    state=$(python3 -c 'import json,sys; print(next((t.get("agentState") or "" for t in json.load(sys.stdin).get("terminals",[]) if t.get("id")==sys.argv[1]),""))' "$tid" <<<"$listing")
+  else
+    state=$(sw_lane "$RUN" "$lane" terminal_state)
+  fi
   if [ "$op" = state ]; then echo "$state"; exit; fi
+  [ -n "${listing:-}" ] || { echo "terminal=$state"; exit; }
   scr=$(mktemp); trap 'rm -f "$scr"' EXIT
   sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
   remote=$(sw_lane_origin_head "$RUN" "$lane" 2>/dev/null) || remote=unknown
