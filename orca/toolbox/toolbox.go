@@ -231,6 +231,9 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	case "lane.start", "lane.steer", "lane.stop":
 		if cmd == "lane.start" && o.phase != "" {
+			if t.Status == "running" && t.Phase == "" && o.phase == "swe" {
+				t.Phase = o.phase
+			}
 			var err error
 			if t.Phase == o.phase && !sweRework(o, t) {
 				err = validate(ctx, o, cmd, t, tasks)
@@ -764,7 +767,7 @@ func runFile(dir, name string) bool {
 // phaseBrief is the run-relative brief the skill stored for the lane's
 // current phase: the copy snl_spawn keeps, else the written phase brief.
 func phaseBriefFor(dir, id, phase string) string {
-	for _, name := range []string{id + "." + phase + ".brief.txt", filepath.Join("briefs", id+"."+phase+".md")} {
+	for _, name := range []string{id + "." + phase + ".brief.txt", filepath.Join("briefs", id+"."+phase+".md"), id + "." + phase + ".brief"} {
 		if runFile(dir, name) {
 			return name
 		}
@@ -838,6 +841,9 @@ func mutate(ctx context.Context, o options, op string, t *task, text string, out
 		if found {
 			var validationErr error
 			if op == "lane.start" && o.phase != "" {
+				if t.Status == "running" && t.Phase == "" && o.phase == "swe" {
+					t.Phase = o.phase
+				}
 				if t.Phase == o.phase && !sweRework(o, t) {
 					validationErr = validate(ctx, o, op, t, tasks)
 				} else {
