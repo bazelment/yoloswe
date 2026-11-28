@@ -1351,14 +1351,16 @@ run=$RUN
 export RUN=$run
 . "$sw/swarm_nebula.sh"
 care='` + terminalCare + `'
-case "$op" in approval|accept-review-check|ready-check|merge-check)
+case "$op" in task|report-word|head-checks|lane-gh|state|check|approval|accept-review-check|ready-check|merge-check)
   # Read helpers may cache a repo slug or emit advisory events. Confine those
   # incidental writes to scratch, leaving every host and mirror file intact.
-  preflight_run=$(mktemp -d); trap 'rm -rf "$preflight_run"' EXIT
+  preflight_run=$(mktemp -d); scr=; trap 'rm -rf "$preflight_run"; [ -z "$scr" ] || rm -f "$scr"' EXIT
   cp "$RUN/state.json" "$preflight_run/state.json"
+  [ ! -f "$RUN/EVENTS" ] || cp "$RUN/EVENTS" "$preflight_run/EVENTS"
   mkdir "$preflight_run/reports"
-  report="reports/$lane.review.r$round.md"
-  [ ! -f "$RUN/$report" ] || cp "$RUN/$report" "$preflight_run/$report"
+  for report in "$RUN"/reports/"$lane".*.r"$round".md; do
+    [ ! -f "$report" ] || cp "$report" "$preflight_run/reports/"
+  done
   for cache in "$RUN"/.repo-slug*; do
     [ ! -f "$cache" ] || cp "$cache" "$preflight_run/"
   done
@@ -1374,7 +1376,7 @@ case "$op" in
   fi
   if [ "$op" = state ]; then echo "$state"; exit; fi
   [ -n "${listing:-}" ] || { echo "terminal=$state"; exit; }
-  scr=$(mktemp); trap 'rm -f "$scr"' EXIT
+  scr=$(mktemp)
   sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
   remote=$(sw_lane_origin_head "$RUN" "$lane" 2>/dev/null) || remote=unknown
   echo "terminal=$state remote=${remote:-unknown}"

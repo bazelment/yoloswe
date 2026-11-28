@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1133,6 +1134,71 @@ func TestNebulaSwarmShadowReads(t *testing.T) {
 				t.Fatalf("out=%q err=%v, want %q", out, err, want)
 			}
 		})
+	}
+}
+
+func TestNebulaSwarmReadsLeaveRunUnchanged(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string][]string{
+		"task": {"task", "working", "pr"}, "report-word": {"report-word", "working", "HEAD"},
+		"head-checks": {"head-checks", "working"}, "lane-gh": {"lane-gh", "working", "pr", "view", "7"}, "state": {"state", "working"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, scripts, _ := nebulaFixture(t)
+			before, err := treeBytes(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = run(t, dir, scripts, args...)
+			if err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			after, err := treeBytes(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("run changed: before=%v after=%v", before, after)
+			}
+		})
+	}
+}
+
+func treeBytes(dir string) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		out[rel], err = os.ReadFile(path)
+		return err
+	})
+	return out, err
+}
+
+func TestNebulaSwarmPreflightReadsEventsFromScratch(t *testing.T) {
+	t.Parallel()
+	dir, scripts, _ := nebulaFixture(t)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "state.json", strings.Replace(string(raw), `"pr_head":"abc123"`, `"pr_head":"abc123","approval_sha":"abc123"`, 1))
+	writeRun(t, dir, "EVENTS", "preflight sentinel\n")
+	script, err := os.ReadFile(filepath.Join(scripts, "swarm_nebula.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptText := strings.Replace(string(script), `head_check_guard() { jq -e 'length > 0 and all(.[]; .conclusion == "SUCCESS")' <<<"$1" >/dev/null; }`, `head_check_guard() { grep -q 'preflight sentinel' "$3"; }`, 1)
+	writeRun(t, scripts, "swarm_nebula.sh", scriptText)
+	intent := t.TempDir()
+	if _, err := run(t, dir, scripts, "pr", "ready", "7", "--shadow", "--intent-dir", intent); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+	if err != nil || !strings.Contains(string(actions), `"preflight":"passed"`) {
+		t.Fatalf("actions=%q err=%v", actions, err)
 	}
 }
 
