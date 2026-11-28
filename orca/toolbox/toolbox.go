@@ -49,6 +49,9 @@ const nebulaSwarmWriteRefusal = "not supported on nebula-swarm runs yet"
 //nolint:govet // ledger projection follows the run JSON shape.
 type task struct {
 	ID, Status, Phase, Brief, Mission, Description, Checks, Hold string
+	PhaseKind                                                    string `json:"phase_kind,omitempty"`
+	PhaseModel                                                   string `json:"phase_model,omitempty"`
+	PRDraft                                                      *bool  `json:"pr_draft,omitempty"`
 	WaitingOn                                                    string `json:"waiting_on"`
 	NebulaSession                                                string `json:"nebula_session"`
 	NebulaTerminal                                               string `json:"nebula_terminal"`
@@ -182,6 +185,16 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	t := &tasks[i]
 	switch cmd {
+	case "lane.restart":
+		if !o.shadow {
+			return refuse("backend restart is not supported by the live skill adapter")
+		}
+		if len(rest) != 3 {
+			return refuse("lane restart requires lane, backend, and model")
+		}
+		return mutate(ctx, o, cmd, t, strings.Join(rest[1:], " "), out)
+	case "pr.draft":
+		return mutate(ctx, o, cmd, t, t.PRHead, out)
 	case "task", "state", "report-word", "head-checks", "lane-gh":
 		text := ""
 		if cmd == "task" || cmd == "report-word" {
@@ -678,7 +691,7 @@ func validate(ctx context.Context, o options, op string, t *task, tasks []task) 
 	if _, err := os.Stat(filepath.Join(o.dir, t.ID+".hold-advance")); err == nil {
 		virtualAdvance = true
 	}
-	if virtualAdvance && strings.HasPrefix(op, "lane.") && op != "lane.steer" && !(op == "lane.start" && (o.phase != "" || t.Status == "planned")) {
+	if virtualAdvance && strings.HasPrefix(op, "lane.") && op != "lane.steer" && op != "lane.restart" && !(op == "lane.start" && (o.phase != "" || t.Status == "planned")) {
 		held = append(held, t.ID+".hold-advance")
 	}
 	if len(held) > 0 {
@@ -718,7 +731,7 @@ func validate(ctx context.Context, o options, op string, t *task, tasks []task) 
 				return refuse("lane %s depends on unfinished lane %s", t.ID, id)
 			}
 		}
-	case "lane.steer", "lane.stop":
+	case "lane.steer", "lane.stop", "lane.restart":
 		if t.NebulaSession == "" || t.NebulaTerminal == "" {
 			return refuse("lane %s has no current terminal", t.ID)
 		}
@@ -783,6 +796,9 @@ func mutate(ctx context.Context, o options, op string, t *task, text string, out
 	fingerprint := op + "\x00" + t.ID + "\x00" + text
 	if op == "lane.start" {
 		fingerprint += "\x00phase=" + o.phase + "\x00brief=" + o.brief
+	}
+	if op == "lane.restart" {
+		fingerprint += fmt.Sprintf("\x00%s\x00%d\x00%s\x00%s", t.Phase, t.Round, t.PRHead, t.NebulaTerminal)
 	}
 	sum := sha256.Sum256([]byte(cmp.Or(o.key, fingerprint)))
 	receipt := filepath.Join(actions, hex.EncodeToString(sum[:]))
@@ -902,6 +918,11 @@ func recordIntent(dir, op string, t *task, text string, o options) error {
 		reason = "would mark ready"
 	}
 	arguments := map[string]string{"action_key": o.key, "text": text, "phase": t.Phase, "terminal_id": t.NebulaTerminal}
+	if op == "lane.restart" {
+		arguments["backend"], arguments["model"], _ = strings.Cut(text, " ")
+		arguments["round"], arguments["head"] = strconv.Itoa(max(t.Round, 1)), t.PRHead
+		reason = "would stop current terminal and restart the same phase, round and head"
+	}
 	if o.preflight != "" {
 		arguments["preflight"], arguments["preflight_detail"] = o.preflight, o.preflightDetail
 	}
@@ -1092,6 +1113,7 @@ case $op in
  else snl_fund_planned "$lane"; fi ;;
  lane.steer) snl_nb term send "$tid" --file "$msg" ;;
  lane.stop) snl_nb term stop "$tid" ;;
+ pr.draft) snl_lane_gh "$lane" pr ready "$(snl_task "$lane" pr)" --undo ;;
  pr.rerun) pr=$(snl_task "$lane" pr)
   live=$(snl_lane_gh "$lane" pr view "$pr" --json headRefOid --jq .headRefOid) || { echo "PR head unreadable" >&2; exit 3; }
   [ "$live" = "$text" ] || { echo "PR #$pr head $live does not match exact ledger head $text" >&2; exit 3; }

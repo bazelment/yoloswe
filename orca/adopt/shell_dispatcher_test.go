@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -930,6 +932,112 @@ func TestApproveVerifiedPassUnderHoldAdvance(t *testing.T) {
 			}
 			if approve != nil || ready != nil || merge != nil || strings.Contains(string(got), "merge L1") || !strings.Contains(string(got), wantHandMerge) {
 				t.Fatalf("approve = %v, ready = %v, merge = %v, calls = %q", approve, ready, merge, got)
+			}
+		})
+	}
+}
+
+// The fake follows the tick's standing-rule instruction, reads the same files
+// as the CLI model, and submits its decision through the real shadow toolbox.
+func TestFakeStandingRulesClaude(t *testing.T) {
+	endpoint := os.Getenv("ORCA_FAKE_RULES_ENDPOINT")
+	if endpoint == "" {
+		return
+	}
+	var prompt string
+	if i := slices.Index(os.Args, "--system-prompt"); i > 0 && i+1 < len(os.Args) {
+		prompt = os.Args[i+1]
+	}
+	fakeClaude(func(turn int) {
+		if turn != 1 {
+			return
+		}
+		dir := os.Getenv("ORCA_TOOLBOX_DIR")
+		objective, _ := os.ReadFile(filepath.Join(dir, "OBJECTIVE.md"))
+		events, _ := os.ReadFile(filepath.Join(dir, "EVENTS"))
+		var status bytes.Buffer
+		err := toolbox.Run(context.Background(), []string{"status"}, &status)
+		var lanes []struct {
+			ID, Phase  string
+			PhaseKind  string `json:"phase_kind"`
+			PhaseModel string `json:"phase_model"`
+			PR         int
+		}
+		_ = json.Unmarshal(status.Bytes(), &lanes)
+		if strings.Contains(prompt, "On every phase start and PR open/update") && err == nil {
+			for _, l := range lanes {
+				var args []string
+				if l.Phase == "review" && l.PhaseKind == "claude" && l.PhaseModel == "sonnet" && strings.Contains(string(objective), "All phases Codex-first") {
+					args = []string{"lane", "restart", l.ID, "codex", "gpt-6.1-sol", "--action-key", "rules-" + l.ID}
+				} else if l.PR == 7 && strings.Contains(string(events), "deploy.yaml") && strings.Contains(string(objective), "Deploy-path PRs stay DRAFT until merge") {
+					args = []string{"pr", "draft", "7", "--action-key", "draft-7"}
+				}
+				if len(args) > 0 {
+					err = toolbox.Run(context.Background(), args, io.Discard)
+				}
+			}
+		}
+		result := string(objective) + "\n" + status.String() + "\n" + string(events)
+		if err != nil {
+			result += "\nERROR: " + err.Error()
+		}
+		resp, postErr := http.Post(endpoint, "text/plain", strings.NewReader(result))
+		if postErr == nil {
+			_ = resp.Body.Close()
+		}
+	})
+}
+
+func TestShellDispatcherStandingRules(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, row, event, action string }{
+		{"phase_start", `"phase":"review","phase_kind":"claude","phase_model":"sonnet","round":1,"pr_head":"abc123","session_id":"s1","terminals":{"review":{"1":"t1"}}`, "L1 phase-start review r1 claude sonnet head=abc123", "lane.restart"},
+		{"pr_open", `"phase":"swe","phase_kind":"codex","phase_model":"gpt-6.1-sol","pr":7,"pr_head":"abc123","pr_draft":false`, "L1 pr #7 opened non-draft; changed path: .github/workflows/deploy.yaml", "pr.draft"},
+		{"pr_update", `"phase":"swe","phase_kind":"codex","phase_model":"gpt-6.1-sol","pr":7,"pr_head":"def456","pr_draft":false`, "L1 pr #7 updated non-draft; changed path: .github/workflows/deploy.yaml", "pr.draft"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			live, scripts := t.TempDir(), t.TempDir()
+			write(t, filepath.Join(live, "OBJECTIVE.md"), "Goal: synthetic standing-rules fixture\nAll phases Codex-first\nDeploy-path PRs stay DRAFT until merge\n")
+			ledger := `{"config":{"orchestrator_session_id":"fixture"},"tasks":[{"id":"L1","status":"running",` + tc.row + `}]}`
+			write(t, filepath.Join(live, "state.json"), ledger)
+			write(t, filepath.Join(live, "EVENTS"), tc.event+"\n")
+			write(t, filepath.Join(scripts, "swarm_nebula.sh"), "sw_lane() { echo working; }\n")
+			ticks := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				ticks <- string(raw)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			_, intent := superviseFake(t, store.NewMemoryStore(clock.RealClock{}), live, scripts, "TestFakeStandingRulesClaude", "ORCA_FAKE_RULES_ENDPOINT="+shq(server.URL))
+			select {
+			case evidence := <-ticks:
+				for _, want := range []string{"All phases Codex-first", "Deploy-path PRs stay DRAFT until merge", tc.event} {
+					if !strings.Contains(evidence, want) {
+						t.Errorf("model evidence missing %q: %s", want, evidence)
+					}
+				}
+				if strings.Contains(evidence, "ERROR:") {
+					t.Fatal(evidence)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("fake model did not complete a tick")
+			}
+			raw, err := os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+			if err != nil || !strings.Contains(string(raw), `"action":"`+tc.action+`"`) {
+				t.Fatalf("intent=%s err=%v, want %s", raw, err, tc.action)
+			}
+			if tc.action == "lane.restart" {
+				for _, want := range []string{`"terminal_id":"t1"`, `"phase":"review"`, `codex`, `gpt-6.1-sol`, `"round":"1"`, `"head":"abc123"`} {
+					if !strings.Contains(string(raw), want) {
+						t.Errorf("restart intent missing %s: %s", want, raw)
+					}
+				}
+			}
+			unchanged, err := os.ReadFile(filepath.Join(live, "state.json"))
+			if err != nil || string(unchanged) != ledger {
+				t.Fatalf("fixture source changed: %s %v", unchanged, err)
 			}
 		})
 	}
