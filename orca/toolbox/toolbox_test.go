@@ -1167,7 +1167,7 @@ func TestNebulaSwarmCheckRemoteReadFailureIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = f.WriteString(`sw_lane_gh() { return 1; }
+	_, err = f.WriteString(`ghx() { return 1; }
 `)
 	_ = f.Close()
 	if err != nil {
@@ -1342,7 +1342,7 @@ func nebulaFixture(t *testing.T) (dir, skill, calls string) {
 	t.Helper()
 	dir, skill = t.TempDir(), t.TempDir()
 	calls = filepath.Join(skill, "calls")
-	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","branch":"swarm-lane/run/working","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
+	state := `{"config":{"base":"main","target":"main","repo":"owner/repo"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","branch":"swarm-lane/run/working","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
 	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
 SW_REPO_CONFIG=${SW_REPO_CONFIG:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/repo-config.sh}
 SW_CAPTURE=${SW_CAPTURE:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/capture.sh}
@@ -1351,6 +1351,7 @@ sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; return 99; }
 sw_lane() { /usr/bin/env python3 -c 'import json,sys
 s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
 sw_lane_gh() { echo cached-slug > "$1/.repo-slug"; shift 2; if [ "$1" = api ]; then echo "READ $*" >> "$CALLS"; echo abc123; return 0; fi; case "$1 $2" in "pr view") echo "READ $*" >> "$CALLS" ;; *) echo "WRITE $*" >> "$CALLS"; return 99 ;; esac; cat "$(dirname "$CALLS")/view.json"; }
+ghx() { if [ "$1" = api ]; then echo "READ $*" >> "$CALLS"; echo abc123; return 0; fi; return 1; }
 sw_pr() { echo WRITE sw_pr >> "$CALLS"; return 99; }
 sw_verdict() { echo WRITE sw_verdict >> "$CALLS"; return 99; }
 sw_merge() { echo WRITE sw_merge >> "$CALLS"; return 99; }
