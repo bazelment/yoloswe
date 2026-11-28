@@ -1140,7 +1140,7 @@ func TestNebulaSwarmShadowReads(t *testing.T) {
 func TestNebulaSwarmReadsLeaveRunUnchanged(t *testing.T) {
 	t.Parallel()
 	for name, args := range map[string][]string{
-		"task": {"task", "working", "pr"}, "report-word": {"report-word", "working", "HEAD"},
+		"check": {"check", "working"}, "task": {"task", "working", "pr"}, "report-word": {"report-word", "working", "HEAD"},
 		"head-checks": {"head-checks", "working"}, "lane-gh": {"lane-gh", "working", "pr", "view", "7"}, "state": {"state", "working"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1149,9 +1149,12 @@ func TestNebulaSwarmReadsLeaveRunUnchanged(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = run(t, dir, scripts, args...)
+			out, err := run(t, dir, scripts, args...)
 			if err != nil {
 				t.Fatalf("read failed: %v", err)
+			}
+			if want := map[string]string{"check": "lane working status=running", "task": "7\n"}[name]; want != "" && !strings.Contains(out, want) {
+				t.Fatalf("out=%q, want %q", out, want)
 			}
 			after, err := treeBytes(dir)
 			if err != nil {
@@ -1161,6 +1164,23 @@ func TestNebulaSwarmReadsLeaveRunUnchanged(t *testing.T) {
 				t.Fatalf("run changed: before=%v after=%v", before, after)
 			}
 		})
+	}
+}
+
+func TestNebulaSwarmReadHelperFailurePropagates(t *testing.T) {
+	t.Parallel()
+	dir, scripts, _ := nebulaFixture(t)
+	f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("sw_lane() { return 17; }\n")
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, dir, scripts, "task", "working", "pr"); err == nil {
+		t.Fatal("failed read helper was reported as successful")
 	}
 }
 
@@ -1279,6 +1299,8 @@ func nebulaFixture(t *testing.T) (dir, skill, calls string) {
 	calls = filepath.Join(skill, "calls")
 	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
 	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
+SW_REPO_CONFIG=${SW_REPO_CONFIG:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/repo-config.sh}
+SW_CAPTURE=${SW_CAPTURE:-$(git rev-parse --show-toplevel 2>/dev/null)/.claude/swarm/capture.sh}
 sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; else return 2; fi; }
 sw_lane() { /usr/bin/env python3 -c 'import json,sys
 s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
