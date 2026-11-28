@@ -1358,8 +1358,9 @@ case "$op" in task|report-word|head-checks|lane-gh|state|check|approval|accept-r
   cp "$RUN/state.json" "$preflight_run/state.json"
   [ ! -f "$RUN/EVENTS" ] || cp "$RUN/EVENTS" "$preflight_run/EVENTS"
   mkdir "$preflight_run/reports"
-  report="reports/$lane.review.r$round.md"
-  [ ! -f "$RUN/$report" ] || cp "$RUN/$report" "$preflight_run/$report"
+  for report in "$RUN"/reports/"$lane".*.r"$round".md; do
+    [ ! -f "$report" ] || cp "$report" "$preflight_run/reports/"
+  done
   for cache in "$RUN"/.repo-slug*; do
     [ ! -f "$cache" ] || cp "$cache" "$preflight_run/"
   done
