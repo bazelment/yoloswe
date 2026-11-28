@@ -245,7 +245,7 @@ func Execute(
 			subcmd = args[0]
 			explicitSubcmd = true
 			rest = args[1:]
-		case "wait", "status", "check", "lane", "pr", "ask", "note":
+		case "wait", "status", "check", "lane", "pr", "ask", "note", "task", "state", "report-word", "head-checks", "lane-gh":
 			return toolbox.Run(ctx, args, stdout)
 		case "-h", "--help", "help":
 			printUsage(stdout)

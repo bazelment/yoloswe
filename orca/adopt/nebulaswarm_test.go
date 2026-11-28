@@ -28,6 +28,7 @@ import (
 	"github.com/bazelment/yoloswe/orca/planner"
 	"github.com/bazelment/yoloswe/orca/recipe"
 	"github.com/bazelment/yoloswe/orca/store"
+	"github.com/bazelment/yoloswe/orca/toolbox"
 )
 
 const nsRun = "20261114-trial-m1"
@@ -1438,4 +1439,17 @@ func TestSubagentSwarmLocalBareRepoResolution(t *testing.T) {
 		}
 	})
 
+}
+
+func TestNebulaSwarmConfigOnlyFormat(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "state.json"), `{"config":{"orchestrator_session_id":"synthetic-orchestrator"},"tasks":[]}`)
+	if got := DetectFormat(dir); got != FormatNebulaSwarm {
+		t.Fatalf("adopt format=%q", got)
+	}
+	err := toolbox.Run(t.Context(), []string{"note", "synthetic", "--dir", dir, "--skill", filepath.Join(t.TempDir(), "unavailable")}, io.Discard)
+	if !errors.Is(err, toolbox.ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
+		t.Fatalf("toolbox did not detect config-only nebula-swarm: %v", err)
+	}
 }

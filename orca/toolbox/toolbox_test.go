@@ -155,7 +155,13 @@ func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "
 func run(t *testing.T, dir, skill string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	err := Run(t.Context(), append(args, "--dir", dir, "--skill", skill), &out)
+	bound := []string{"--dir", dir, "--skill", skill}
+	if args[0] == "lane-gh" {
+		args = append(append([]string{args[0]}, bound...), args[1:]...)
+	} else {
+		args = append(args, bound...)
+	}
+	err := Run(t.Context(), args, &out)
 	return out.String(), err
 }
 
@@ -967,6 +973,269 @@ func TestSkillScriptsRefusalNamesPathsTried(t *testing.T) {
 	if got := skillCalls(t, calls); got != "" {
 		t.Fatalf("skill calls=%q", got)
 	}
+}
+
+func TestNebulaSwarmShadowPRIntents(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"approve", "ready", "merge"} {
+		t.Run(op, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeRun(t, dir, "state.json", strings.Replace(string(raw), `"pr_head":"abc123"`, `"pr_head":"abc123","approval_sha":"abc123"`, 1))
+			intent := t.TempDir()
+			before, err := Snapshot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := run(t, dir, scripts, "pr", op, "7", "--shadow", "--intent-dir", intent)
+			if err != nil {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			actions, err := os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+			if err != nil || !strings.Contains(string(actions), `"action":"pr.`+op+`"`) || !strings.Contains(string(actions), `"preflight":"passed"`) {
+				t.Fatalf("actions=%q err=%v", actions, err)
+			}
+			if got := skillCalls(t, calls); strings.Contains(got, "WRITE") {
+				t.Fatalf("write script ran: %s", got)
+			}
+			for _, path := range []string{".repo-slug", ".orca-actions"} {
+				if _, err := os.Stat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+					t.Fatalf("preflight wrote %s into run: %v", path, err)
+				}
+			}
+			after, err := Snapshot(dir)
+			if err != nil || fmt.Sprint(before) != fmt.Sprint(after) {
+				t.Fatalf("run changed: before=%v after=%v err=%v", before, after, err)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmShadowPRPreflightStatus(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"approve", "ready", "merge"} {
+		for _, status := range []string{"unknown", "failed"} {
+			t.Run(op+"/"+status, func(t *testing.T) {
+				dir, scripts, calls := nebulaFixture(t)
+				raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRun(t, dir, "state.json", strings.Replace(string(raw), `"pr_head":"abc123"`, `"pr_head":"abc123","approval_sha":"abc123"`, 1))
+				if status == "unknown" {
+					if err := os.Remove(filepath.Join(scripts, "swarm_nebula.sh")); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeRun(t, scripts, "view.json", `{"headRefOid":"moved"}`)
+				}
+				intent := t.TempDir()
+				out, err := run(t, dir, scripts, "pr", op, "7", "--shadow", "--intent-dir", intent)
+				if err != nil {
+					t.Fatalf("intent lost: out=%q err=%v", out, err)
+				}
+				raw, err = os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+				var action struct {
+					Arguments map[string]string
+					Action    string
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(raw, &action); err != nil {
+					t.Fatal(err)
+				}
+				if action.Action != "pr."+op || action.Arguments["preflight"] != status || action.Arguments["preflight_detail"] == "" {
+					t.Fatalf("intent=%s", raw)
+				}
+				if got := skillCalls(t, calls); strings.Contains(got, "WRITE") {
+					t.Fatalf("write script ran: %s", got)
+				}
+			})
+		}
+	}
+}
+
+func TestNebulaSwarmShadowAcceptReview(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	head := strings.Repeat("a", 40)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "state.json", strings.NewReplacer(`"round":1`, `"round":2`, "abc123", head).Replace(string(raw)))
+	writeRun(t, dir, "reports/working.review.r2.md", "Outcome: needs-swe\nHEAD: "+head+"\nBreaks: follow-up outside this lane\n")
+	writeRun(t, scripts, "view.json", `{"headRefOid":"`+head+`","statusCheckRollup":[{"conclusion":"SUCCESS"}]}`)
+	intent := t.TempDir()
+	out, err := run(t, dir, scripts, "pr", "approve", "7", "--accept", "follow up separately", "--shadow", "--intent-dir", intent)
+	if err != nil {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+	if err != nil || !strings.Contains(string(raw), `"preflight":"passed"`) {
+		t.Fatalf("intent=%s err=%v", raw, err)
+	}
+	if got := skillCalls(t, calls); strings.Contains(got, "WRITE") {
+		t.Fatalf("write script ran: %s", got)
+	}
+}
+
+func TestNebulaSwarmLaneGHFlags(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	var out bytes.Buffer
+	args := []string{"lane-gh", "--dir", dir, "--skill", scripts, "working", "pr", "view", "7", "--json", "headRefOid"}
+	if err := Run(t.Context(), args, &out); err != nil || !strings.Contains(out.String(), `"headRefOid":"abc123"`) {
+		t.Fatalf("out=%q err=%v", out.String(), err)
+	}
+	if got := skillCalls(t, calls); !strings.Contains(got, "READ pr view 7 --json headRefOid") {
+		t.Fatalf("forwarded args: %s", got)
+	}
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	args = []string{"lane-gh", "--dir", dir, "--skill", scripts, "working", "pr", "merge", "7", "--squash"}
+	if err := Run(t.Context(), args, &out); !errors.Is(err, ErrRefused) {
+		t.Fatalf("write verb: %v", err)
+	}
+	if got := skillCalls(t, calls); got != "" {
+		t.Fatalf("write reached skill: %s", got)
+	}
+}
+
+func TestNebulaSwarmShadowReads(t *testing.T) {
+	t.Parallel()
+	dir, scripts, _ := nebulaFixture(t)
+	intent := t.TempDir()
+	for command, want := range map[string]string{
+		"task working pr":           "7\n",
+		"check working":             "lane working status=running terminal=working remote=unknown\nbusy=unknown\nphase=review agent=working",
+		"state working":             "working\n",
+		"report-word working HEAD":  "abc123\n",
+		"head-checks working":       "PR #7 checks passed at abc123\n",
+		"pr checks 7":               "PR #7 checks passed at abc123\n",
+		"lane-gh working pr view 7": `"headRefOid":"abc123"`,
+	} {
+		args := strings.Fields(command)
+		t.Run(command, func(t *testing.T) {
+			opts := []string{"--shadow", "--intent-dir", intent}
+			if args[0] == "lane-gh" {
+				args = append(append([]string{args[0]}, opts...), args[1:]...)
+			} else {
+				args = append(args, opts...)
+			}
+			out, err := run(t, dir, scripts, args...)
+			if err != nil || !strings.Contains(out, want) {
+				t.Fatalf("out=%q err=%v, want %q", out, err, want)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmShadowWritesRecordIntents(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "note", args: []string{"note", "shadow note"}},
+		{name: "lane.start", args: []string{"lane", "start", "funded"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			intent := t.TempDir()
+			args := append(append([]string{}, tc.args...), "--shadow", "--intent-dir", intent)
+			if out, err := run(t, dir, scripts, args...); err != nil || out != "shadow: recorded\n" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			if got := skillCalls(t, calls); got != "" {
+				t.Fatalf("shadow reached the skill: %q", got)
+			}
+			actions, err := os.ReadFile(filepath.Join(intent, "actions.jsonl"))
+			if err != nil || !strings.Contains(string(actions), `"action":"`+tc.name+`"`) {
+				t.Fatalf("actions=%q err=%v", actions, err)
+			}
+			if tc.name == "lane.start" {
+				overlay, err := os.ReadFile(filepath.Join(intent, "ledger-overlay.json"))
+				if err != nil || !strings.Contains(string(overlay), `"funded"`) {
+					t.Fatalf("overlay=%q err=%v", overlay, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".orca-actions")); !os.IsNotExist(err) {
+				t.Fatalf("shadow wrote receipts into the run: %v", err)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmWritesRefusedBeforeScriptCall(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	for _, args := range [][]string{
+		{"note", "would write"}, {"ask", "would ask"},
+		{"lane", "start", "working"}, {"lane", "steer", "working", "go"}, {"lane", "stop", "working"}, {"lane", "hold", "working"},
+		{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"},
+	} {
+		if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	if got := skillCalls(t, calls); got != "" {
+		t.Fatalf("refused writes sourced skill: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".orca-actions")); !os.IsNotExist(err) {
+		t.Fatalf("refused writes created receipts: %v", err)
+	}
+}
+
+func TestNebulaSwarmHeadChecksRefuseMovedAndRedHeads(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, head, conclusion string }{
+		{"moved", "def456", "SUCCESS"}, {"red", "abc123", "FAILURE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, _ := nebulaFixture(t)
+			writeRun(t, scripts, "view.json", fmt.Sprintf(`{"headRefOid":%q,"statusCheckRollup":[{"conclusion":%q}]}`, tc.head, tc.conclusion))
+			if _, err := run(t, dir, scripts, "head-checks", "working"); err == nil {
+				t.Fatal("unsafe head checks passed")
+			}
+		})
+	}
+}
+
+func nebulaFixture(t *testing.T) (dir, skill, calls string) {
+	t.Helper()
+	dir, skill = t.TempDir(), t.TempDir()
+	calls = filepath.Join(skill, "calls")
+	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}},{"id":"funded","status":"planned","brief":"funded mission"}]}`
+	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
+sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; else return 2; fi; }
+sw_lane() { /usr/bin/env python3 -c 'import json,sys
+s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
+sw_lane_gh() { echo cached-slug > "$1/.repo-slug"; shift 2; case "$1 $2" in "pr view") echo "READ $*" >> "$CALLS" ;; *) echo "WRITE $*" >> "$CALLS"; return 99 ;; esac; cat "$(dirname "$CALLS")/view.json"; }
+sw_pr() { echo WRITE sw_pr >> "$CALLS"; return 99; }
+sw_verdict() { echo WRITE sw_verdict >> "$CALLS"; return 99; }
+sw_merge() { echo WRITE sw_merge >> "$CALLS"; return 99; }
+head_check_guard() { jq -e 'length > 0 and all(.[]; .conclusion == "SUCCESS")' <<<"$1" >/dev/null; }
+`
+	for name, body := range map[string]string{
+		"state.json": state,
+		"EVENTS":     "2026-11-27T00:00:00Z\tworking\tstarted\treview t1\n",
+		"env.sh":     "export RUN=" + shq(dir) + "\n",
+	} {
+		writeRun(t, dir, name, body)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "reports/working.review.r1.md", "Outcome: done\nHEAD: abc123\n")
+	writeRun(t, skill, "swarm_nebula.sh", script)
+	writeRun(t, skill, "view.json", `{"headRefOid":"abc123","state":"OPEN","isDraft":false,"statusCheckRollup":[{"conclusion":"SUCCESS"}]}`)
+	return dir, skill, calls
 }
 
 // lane hold writes the skill's .hold-advance file with its reason, under any
