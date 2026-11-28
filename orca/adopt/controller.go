@@ -1298,16 +1298,22 @@ func validatePathComponent(label, value string) error {
 // and symlink component) remain inside the host run directory. Ledger data is
 // untrusted: an absolute path, symlink escape, or traversal must never escape dir.
 func resolveBriefPath(dir, brief string) (string, error) {
-	if filepath.IsAbs(brief) || strings.HasPrefix(brief, "/") || strings.HasPrefix(brief, `\`) {
+	if !filepath.IsAbs(brief) && (strings.HasPrefix(brief, "/") || strings.HasPrefix(brief, `\`)) {
 		return "", fmt.Errorf("brief path %q must be inside the run directory", brief)
-	}
-	clean := filepath.Clean(brief)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("brief path %q escapes the run directory", brief)
 	}
 	base, err := filepath.Abs(dir)
 	if err != nil {
 		return "", fmt.Errorf("resolve run directory for brief path %q: %w", brief, err)
+	}
+	clean := filepath.Clean(brief)
+	if filepath.IsAbs(clean) {
+		clean, err = filepath.Rel(base, clean)
+		if err != nil {
+			return "", fmt.Errorf("brief path %q must be inside the run directory: %w", brief, err)
+		}
+	}
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("brief path %q escapes the run directory", brief)
 	}
 	resolvedBase, err := filepath.EvalSymlinks(base)
 	if err != nil {

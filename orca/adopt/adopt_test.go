@@ -1475,22 +1475,42 @@ func TestImportsCurrentRoundOfTwoLaneRun(t *testing.T) {
 	}
 }
 
-func TestControllerStateRejectsBriefOutsideRunDirectory(t *testing.T) {
+func TestControllerStateBriefPaths(t *testing.T) {
 	t.Parallel()
-	for _, brief := range []string{"../outside.md", "/tmp/outside.md"} {
-		t.Run(brief, func(t *testing.T) {
+	for _, name := range []string{"absolute", "relative", "absolute-outside", "traversal", "symlink", "absolute-symlink"} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "outside.md"), []byte("secret"), 0o600); err != nil {
+			root := t.TempDir()
+			dir := filepath.Join(root, "run")
+			if err := os.Mkdir(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			write(t, filepath.Join(dir, "x.swe.brief"), "fixture mission")
+			outside := filepath.Join(root, "outside.md")
+			write(t, outside, "outside mission")
+			link := filepath.Join(dir, "escape")
+			if err := os.Symlink(outside, link); err != nil {
+				t.Fatal(err)
+			}
+			brief := map[string]string{
+				"absolute": filepath.Join(dir, "x.swe.brief"), "relative": "x.swe.brief",
+				"absolute-outside": outside, "traversal": "../outside.md",
+				"symlink": "escape", "absolute-symlink": link,
+			}[name]
 			write(t, filepath.Join(dir, "state.json"), fmt.Sprintf(`{"config":{"goal":"g"},"tasks":[{"id":"a","title":"A","phase":"swe","status":"running","brief":%q}]}`, brief))
 			r, err := Read(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, _, err = controllerState(r)
-			if err == nil || !strings.Contains(err.Error(), "brief path") || !strings.Contains(err.Error(), "run directory") {
+			_, _, items, err := controllerState(r)
+			if name == "absolute" || name == "relative" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(items) != 1 || items[0].Description != "fixture mission" {
+					t.Fatalf("imported items = %+v, want fixture mission", items)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "brief path") || !strings.Contains(err.Error(), "run directory") {
 				t.Fatalf("controllerState error = %v, want a clear run-directory brief-path error", err)
 			}
 		})
