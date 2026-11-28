@@ -36,6 +36,15 @@ type options struct {
 	timeout                                                          time.Duration
 }
 
+type skillKind uint8
+
+const (
+	legacySkill skillKind = iota
+	nebulaSwarmSkill
+)
+
+const nebulaSwarmWriteRefusal = "not supported on nebula-swarm runs yet"
+
 //nolint:govet // ledger projection follows the run JSON shape.
 type task struct {
 	ID, Status, Phase, Brief, Mission, Description, Checks, Hold string
@@ -111,6 +120,15 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return err
 	}
+	// Refuse current-skill writes before validation, receipts or shadow intents.
+	if isWriteCommand(cmd) {
+		if isNebulaSwarmRun(o.dir) {
+			return refuse("%s: %s", cmd, nebulaSwarmWriteRefusal)
+		}
+		if _, kind, err := skillBackend(ctx, o.skill, o.dir); err == nil && kind == nebulaSwarmSkill {
+			return refuse("%s: %s", cmd, nebulaSwarmWriteRefusal)
+		}
+	}
 	if o.shadow {
 		// Take the overlay lock before mutate's action lock on every shadow path.
 		if err := os.MkdirAll(o.intent, 0o700); err != nil {
@@ -163,10 +181,38 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	t := &tasks[i]
 	switch cmd {
-	case "check":
-		res, err := skill(ctx, o, "check", t, "")
+	case "task", "state", "report-word", "head-checks", "lane-gh":
+		text := ""
+		if cmd == "task" || cmd == "report-word" {
+			if len(rest) != 2 || !fieldName(rest[1]) {
+				return refuse("%s requires one field name", cmd)
+			}
+			text = rest[1]
+		}
+		if cmd == "lane-gh" {
+			if !readOnlyGH(rest[1:]) {
+				return refuse("lane-gh accepts read operations only")
+			}
+			b, _ := json.Marshal(rest[1:])
+			text = string(b)
+		}
+		res, err := skill(ctx, o, cmd, t, text)
 		if err == nil {
-			_, err = fmt.Fprintf(out, "lane %s status=%s %s\n", t.ID, t.Status, res)
+			_, err = fmt.Fprintln(out, res)
+		}
+		return err
+	case "check", "pr.checks":
+		op := "check"
+		if cmd == "pr.checks" {
+			op = "head-checks"
+		}
+		res, err := skill(ctx, o, op, t, t.PRHead)
+		if err == nil {
+			if cmd == "check" {
+				_, err = fmt.Fprintf(out, "lane %s status=%s %s\n", t.ID, t.Status, res)
+			} else {
+				_, err = fmt.Fprintln(out, res)
+			}
 		}
 		return err
 	case "lane.start", "lane.steer", "lane.stop":
@@ -279,6 +325,34 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 	return fmt.Errorf("orca: unknown toolbox command %q", cmd)
 }
 
+func isWriteCommand(cmd string) bool {
+	return cmd == "ask" || cmd == "note" || strings.HasPrefix(cmd, "lane.") ||
+		(strings.HasPrefix(cmd, "pr.") && cmd != "pr.checks")
+}
+
+func fieldName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func readOnlyGH(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	switch args[0] + " " + args[1] {
+	case "pr view", "pr list", "pr checks", "pr diff", "run view", "run list", "repo view":
+		return true
+	}
+	return false
+}
+
 // parse accepts flags anywhere among the positional arguments.
 func parse(args []string) (options, []string, error) {
 	o := options{}
@@ -340,6 +414,15 @@ func load(dir string) ([]task, error) {
 		var fields map[string]any
 		if err := errors.Join(json.Unmarshal(row, &tasks[i]), json.Unmarshal(row, &fields)); err != nil {
 			return nil, fmt.Errorf("parse state.json: %w", err)
+		}
+		var current map[string]json.RawMessage
+		if err := json.Unmarshal(row, &current); err != nil {
+			return nil, fmt.Errorf("parse state.json: %w", err)
+		}
+		var terminals map[string]map[string]string
+		if rawTerminals, ok := current["terminals"]; ok && json.Unmarshal(rawTerminals, &terminals) == nil && terminals != nil {
+			_ = json.Unmarshal(current["session_id"], &tasks[i].NebulaSession)
+			tasks[i].NebulaTerminal = terminals[tasks[i].Phase][strconv.Itoa(max(tasks[i].Round, 1))]
 		}
 		tasks[i].holds = ledgerHolds(fields)
 		canonical, _ := json.Marshal(fields)
@@ -841,22 +924,7 @@ func saveOverlay(o options, rows map[string]overlayEntry) error {
 	return os.WriteFile(filepath.Join(o.intent, "ledger-overlay.json"), b, 0o600)
 }
 
-// skillOps maps toolbox operations onto the subagent-swarm-nebula scripts.
-const skillOps = `set -eu
-sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; brief=$9; status=${10}; round=${11:-1}; current=${12:-}; rework=${14:-}
-run=$RUN; [ ! -r "$RUN/env.sh" ] || . "$RUN/env.sh"
-# env.sh names the live run; a shadow copy's skill calls stay in the copy.
-# SW is the scripts directory SkillDir resolved, env.sh's own unless overridden.
-export RUN=$run SW=$sw
-accept=${13:-}
-export SNL_RUN_ID=${SNL_RUN_ID:-$(basename "$RUN")}
-. "$SW/swarm_nebula_lanes.sh"; . "$SW/lane_ops.sh"; . "$SW/step.sh"
-` + LeaseGuard + `
-# care is the phase terminal as nebula term list reports it, for terminal care.
-# background comes from the screen's tail, as the host reads it: an idle Claude
-# terminal on its own gate shows "N shell[, M monitor] still running"; term list
-# omits backgroundTasks both then and with no shell, so its absence proves nothing.
-care='import datetime as d,json,re,sys
+const terminalCare = `import datetime as d,json,re,sys
 tid,ph,rep,scr=sys.argv[1:]
 raw=open(scr).read()
 try: s=json.loads(raw)
@@ -877,7 +945,24 @@ for t in json.load(sys.stdin).get("terminals",[]):
     last=[l.strip() for l in (t.get("lastTurnText") or "").splitlines() if l.strip()][-1:] or [""]
     print("phase=%s agent=%s signal=%s output_min_ago=%s background=%s%s report_filed=%s" % (ph,t.get("agentState") or "",t.get("agentSignal") or "",age,bg,bt,rep))
     print("last_turn_line="+json.dumps(last[0][:200]))
-    print("screen_tail="+json.dumps([l[:200] for l in tail],ensure_ascii=False))'
+    print("screen_tail="+json.dumps([l[:200] for l in tail],ensure_ascii=False))`
+
+// skillOps maps toolbox operations onto the subagent-swarm-nebula scripts.
+const skillOps = `set -eu
+sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; brief=$9; status=${10}; round=${11:-1}; current=${12:-}; rework=${14:-}
+run=$RUN; [ ! -r "$RUN/env.sh" ] || . "$RUN/env.sh"
+# env.sh names the live run; a shadow copy's skill calls stay in the copy.
+# SW is the scripts directory SkillDir resolved, env.sh's own unless overridden.
+export RUN=$run SW=$sw
+accept=${13:-}
+export SNL_RUN_ID=${SNL_RUN_ID:-$(basename "$RUN")}
+. "$SW/swarm_nebula_lanes.sh"; . "$SW/lane_ops.sh"; . "$SW/step.sh"
+` + LeaseGuard + `
+# care is the phase terminal as nebula term list reports it, for terminal care.
+# background comes from the screen's tail, as the host reads it: an idle Claude
+# terminal on its own gate shows "N shell[, M monitor] still running"; term list
+# omits backgroundTasks both then and with no shell, so its absence proves nothing.
+care='` + terminalCare + `'
 msg=$(mktemp); scr=$(mktemp); trap 'rm -f "$msg" "$scr"' EXIT; printf '%s\n' "$text" > "$msg"
 accept_review_gate() {
   pr=$(snl_task "$lane" pr); head=$(snl_report_word "$lane" review HEAD); verdict=$(snl_report_word "$lane" review Verdict)
@@ -932,6 +1017,12 @@ head_checks_ignoring_draft() {
   return "$rc"
 }
 case $op in
+ task) snl_task "$lane" "$text" ;;
+ report-word) snl_report_word "$lane" "$phase" "$text" ;;
+ lane-gh)
+  mapfile -d '' -t gh_args < <(python3 -c 'import json,sys; sys.stdout.write("\0".join(json.loads(sys.argv[1]))+"\0")' "$text")
+  snl_lane_gh "$lane" "${gh_args[@]}" ;;
+ head-checks) snl_head_checks "$lane" "$(snl_task "$lane" pr)" "$(snl_task "$lane" pr_head)" ;;
  state) snl_terminal_agent_state "$sid" "$tid" ;;
  check) echo "terminal=$(snl_terminal_agent_state "$sid" "$tid") remote=$(snl_lane_remote_head "$lane")"
   if snl_sandbox_busy "$lane"; then echo "busy=yes"; else echo "busy=no"; fi
@@ -1060,43 +1151,114 @@ esac`
 
 // SkillDir is runDir's swarm skill scripts directory: explicit (--skill or
 // ORCA_SNL_DIR) when given, else the SW the run's env.sh exports, else the
-// home skill folder only when env.sh names none. Its error names the paths
-// tried.
+// installed skill for the run format. Its error names the paths tried.
 func SkillDir(ctx context.Context, explicit, runDir string) (string, error) {
+	sw, _, err := skillBackend(ctx, explicit, runDir)
+	return sw, err
+}
+
+func skillBackend(ctx context.Context, explicit, runDir string) (string, skillKind, error) {
 	if explicit != "" {
-		if !isFile(filepath.Join(explicit, "lane_ops.sh")) {
-			return "", refuse("swarm skill scripts unavailable: no lane_ops.sh in --skill %s", explicit)
+		explicit = skillScripts(explicit)
+		kind, ok := identifySkill(explicit)
+		if !ok {
+			return "", legacySkill, refuse("swarm skill scripts unavailable: no lane_ops.sh or swarm_nebula.sh in --skill %s", explicit)
 		}
-		return explicit, nil
+		return explicit, kind, nil
 	}
 	envFile := filepath.Join(runDir, "env.sh")
 	sw := ""
 	if isFile(envFile) {
 		// Source it as skillOps does, so an SW set by any shell form is found.
-		out, err := exec.CommandContext(ctx, "bash", "-c", `unset SW; . "$1" >/dev/null 2>&1; printf %s "${SW:-}"`, "orca-toolbox", envFile).Output()
+		out, err := exec.CommandContext(ctx, "bash", "-c", `unset SW SW_SKILL_DIR; . "$1" >/dev/null 2>&1; printf %s "${SW:-${SW_SKILL_DIR:-}}"`, "orca-toolbox", envFile).Output()
 		if err != nil {
-			return "", refuse("swarm skill scripts unavailable: cannot source %s: %v", envFile, err)
+			return "", legacySkill, refuse("swarm skill scripts unavailable: cannot source %s: %v", envFile, err)
 		}
 		sw = string(out)
 	}
 	if sw != "" {
-		if !isFile(filepath.Join(sw, "lane_ops.sh")) {
-			return "", refuse("swarm skill scripts unavailable: no lane_ops.sh in SW=%s from %s", sw, envFile)
+		sw = skillScripts(sw)
+		if kind, ok := identifySkill(sw); ok {
+			return sw, kind, nil
 		}
-		return sw, nil
+		return "", legacySkill, refuse("swarm skill scripts unavailable: no lane_ops.sh or swarm_nebula.sh in SW=%s from %s", sw, envFile)
+	}
+	// A current run's env.sh intentionally contains only RUN.  When the host
+	// has the matching skill installed, use it without requiring a legacy
+	// export. Legacy runs retain their old fallback and error text.
+	if isNebulaSwarmRun(runDir) {
+		for _, candidate := range nebulaSkillCandidates() {
+			candidate = skillScripts(candidate)
+			if isFile(filepath.Join(candidate, "swarm_nebula.sh")) {
+				return candidate, nebulaSwarmSkill, nil
+			}
+		}
 	}
 	home, _ := os.UserHomeDir()
 	fallback := filepath.Join(home, ".claude", "skills", "subagent-swarm-nebula", "scripts")
 	if !isFile(filepath.Join(fallback, "lane_ops.sh")) {
-		return "", refuse("swarm skill scripts unavailable: %s exports no SW and no lane_ops.sh in %s", envFile, fallback)
+		return "", legacySkill, refuse("swarm skill scripts unavailable: %s exports no SW and no lane_ops.sh in %s", envFile, fallback)
 	}
-	return fallback, nil
+	return fallback, legacySkill, nil
+}
+
+func identifySkill(dir string) (skillKind, bool) {
+	if isFile(filepath.Join(dir, "lane_ops.sh")) {
+		return legacySkill, true
+	}
+	if isFile(filepath.Join(dir, "swarm_nebula.sh")) {
+		return nebulaSwarmSkill, true
+	}
+	return legacySkill, false
+}
+
+func skillScripts(dir string) string {
+	if isFile(filepath.Join(dir, "scripts", "lane_ops.sh")) || isFile(filepath.Join(dir, "scripts", "swarm_nebula.sh")) {
+		return filepath.Join(dir, "scripts")
+	}
+	return dir
+}
+
+func isNebulaSwarmRun(dir string) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		return false
+	}
+	var state struct {
+		Tasks []map[string]json.RawMessage `json:"tasks"`
+	}
+	if json.Unmarshal(raw, &state) != nil {
+		return false
+	}
+	for _, t := range state.Tasks {
+		if _, ok := t["terminals"]; ok {
+			return true
+		}
+		if _, ok := t["session_id"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func nebulaSkillCandidates() []string {
+	var out []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		out = append(out,
+			filepath.Join(home, ".claude", "skills", "nebula-swarm", "scripts"),
+			filepath.Join(home, ".codex", "skills", "nebula-swarm", "scripts"),
+		)
+	}
+	return out
 }
 
 func skill(ctx context.Context, o options, op string, t *task, text string) (string, error) {
-	sw, err := SkillDir(ctx, o.skill, o.dir)
+	sw, kind, err := skillBackend(ctx, o.skill, o.dir)
 	if err != nil {
 		return "", err
+	}
+	if kind == nebulaSwarmSkill {
+		return nebulaSkill(ctx, o, sw, op, t, text)
 	}
 	phase, brief := "", ""
 	if op == "lane.start" && o.phase != "" {
@@ -1106,7 +1268,7 @@ func skill(ctx context.Context, o options, op string, t *task, text string) (str
 		}
 	} else if op == "lane.start" && t.Status == "running" {
 		phase, brief = t.Phase, phaseBrief(o.dir, t)
-	} else if op == "check" {
+	} else if op == "check" || op == "report-word" {
 		phase = t.Phase
 	}
 	repo, err := checkout(ctx, o.dir)
@@ -1122,6 +1284,63 @@ func skill(ctx context.Context, o options, op string, t *task, text string) (str
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("swarm skill %s failed: %w: %s", op, err, strings.TrimSpace(string(raw)))
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// nebulaSkillOps contains only read adapters. The current skill exposes sw_*
+// functions from swarm_nebula.sh rather than the legacy snl_* functions;
+// writes are rejected by Run before this helper can be reached.
+const nebulaSkillOps = `set -eo pipefail
+sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; round=$9
+run=$RUN
+[ ! -r "$RUN/env.sh" ] || . "$RUN/env.sh"
+export RUN=$run
+. "$sw/swarm_nebula.sh"
+care='` + terminalCare + `'
+case "$op" in
+ state|check)
+  listing=$(sw_nb term list "$sid") || exit $?
+  state=$(python3 -c 'import json,sys; print(next((t.get("agentState") or "" for t in json.load(sys.stdin).get("terminals",[]) if t.get("id")==sys.argv[1]),""))' "$tid" <<<"$listing")
+  if [ "$op" = state ]; then echo "$state"; exit; fi
+  scr=$(mktemp); trap 'rm -f "$scr"' EXIT
+  sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
+  remote=$(sw_lane_origin_head "$RUN" "$lane" 2>/dev/null) || remote=unknown
+  echo "terminal=$state remote=${remote:-unknown}"
+  echo "busy=unknown"
+  rep=no; [ ! -s "$RUN/reports/$lane.$phase.r$round.md" ] || rep=yes
+  python3 -c "$care" "$tid" "$phase" "$rep" "$scr" <<<"$listing" ;;
+ task) sw_lane "$RUN" "$lane" "$text" ;;
+ report-word)
+  python3 - "$RUN/reports/$lane.$phase.r$round.md" "$text" <<'PY'
+import sys
+for line in open(sys.argv[1]):
+    key, sep, value = line.partition(":")
+    if sep and key == sys.argv[2]: print(value.strip()); break
+PY
+  ;;
+ lane-gh)
+  mapfile -d '' -t gh_args < <(python3 -c 'import json,sys; sys.stdout.write("\0".join(json.loads(sys.argv[1]))+"\0")' "$text")
+  sw_lane_gh "$RUN" "$lane" "${gh_args[@]}" ;;
+ head-checks)
+  pr=$(sw_lane "$RUN" "$lane" pr)
+  head=$(sw_lane "$RUN" "$lane" pr_head)
+  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,statusCheckRollup) || exit $?
+  live=$(jq -r '.headRefOid // empty' <<<"$view")
+  [ -n "$head" ] && [ "$live" = "$head" ] || { echo "PR head $live does not match ledger head $head" >&2; exit 3; }
+  # sw_pr also writes the ledger. Use its shared guard and discard advisory
+  # EVENTS writes so a checks read cannot change the mirrored run.
+  head_check_guard "$(jq -c '.statusCheckRollup // []' <<<"$view")" "$head" /dev/null
+  echo "PR #$pr checks passed at $head" ;;
+ *) echo "unsupported nebula-swarm operation: $op" >&2; exit 2 ;;
+esac`
+
+func nebulaSkill(ctx context.Context, o options, sw, op string, t *task, text string) (string, error) {
+	cmd := exec.CommandContext(ctx, "bash", "-c", nebulaSkillOps, "orca-toolbox", sw, o.dir, op, t.ID, t.NebulaSession, t.NebulaTerminal, text, t.Phase, strconv.Itoa(max(t.Round, 1)))
+	cmd.Dir = o.dir
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("nebula-swarm skill %s failed: %w: %s", op, err, strings.TrimSpace(string(raw)))
 	}
 	return strings.TrimSpace(string(raw)), nil
 }

@@ -969,6 +969,97 @@ func TestSkillScriptsRefusalNamesPathsTried(t *testing.T) {
 	}
 }
 
+func TestNebulaSwarmShadowReads(t *testing.T) {
+	t.Parallel()
+	dir, scripts, _ := nebulaFixture(t)
+	intent := t.TempDir()
+	for command, want := range map[string]string{
+		"task working pr":           "7\n",
+		"check working":             "lane working status=running terminal=working remote=unknown\nbusy=unknown\nphase=review agent=working",
+		"state working":             "working\n",
+		"report-word working HEAD":  "abc123\n",
+		"head-checks working":       "PR #7 checks passed at abc123\n",
+		"pr checks 7":               "PR #7 checks passed at abc123\n",
+		"lane-gh working pr view 7": `"headRefOid":"abc123"`,
+	} {
+		args := strings.Fields(command)
+		t.Run(command, func(t *testing.T) {
+			out, err := run(t, dir, scripts, append(args, "--shadow", "--intent-dir", intent)...)
+			if err != nil || !strings.Contains(out, want) {
+				t.Fatalf("out=%q err=%v, want %q", out, err, want)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmWritesRefusedBeforeScriptCall(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	for _, shadow := range []bool{false, true} {
+		for _, args := range [][]string{
+			{"note", "would write"}, {"ask", "would ask"},
+			{"lane", "start", "working"}, {"lane", "steer", "working", "go"}, {"lane", "stop", "working"}, {"lane", "hold", "working"},
+			{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"},
+		} {
+			if shadow {
+				args = append(args, "--shadow", "--intent-dir", t.TempDir())
+			}
+			if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
+				t.Errorf("%v: %v", args, err)
+			}
+		}
+	}
+	if got := skillCalls(t, calls); got != "" {
+		t.Fatalf("refused writes sourced skill: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".orca-actions")); !os.IsNotExist(err) {
+		t.Fatalf("refused writes created receipts: %v", err)
+	}
+}
+
+func TestNebulaSwarmHeadChecksRefuseMovedAndRedHeads(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, head, conclusion string }{
+		{"moved", "def456", "SUCCESS"}, {"red", "abc123", "FAILURE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, _ := nebulaFixture(t)
+			writeRun(t, scripts, "view.json", fmt.Sprintf(`{"headRefOid":%q,"statusCheckRollup":[{"conclusion":%q}]}`, tc.head, tc.conclusion))
+			if _, err := run(t, dir, scripts, "head-checks", "working"); err == nil {
+				t.Fatal("unsafe head checks passed")
+			}
+		})
+	}
+}
+
+func nebulaFixture(t *testing.T) (dir, skill, calls string) {
+	t.Helper()
+	dir, skill = t.TempDir(), t.TempDir()
+	calls = filepath.Join(skill, "calls")
+	state := `{"config":{"base":"main","target":"main"},"tasks":[{"id":"working","status":"running","phase":"review","round":1,"pr":7,"pr_head":"abc123","terminal_state":"stale cached state","session_id":"s1","terminals":{"review":{"1":"t1"}}}]}`
+	script := "CALLS=" + shq(calls) + "\necho source >> \"$CALLS\"\n" + `
+sw_nb() { if [ "$1 $2 $3" = 'term list s1' ]; then echo '{"terminals":[{"id":"t1","status":"running","agentState":"working"}]}'; elif [ "$1 $2 $3" = 'term screen t1' ]; then echo 'working'; else return 2; fi; }
+sw_lane() { /usr/bin/env python3 -c 'import json,sys
+s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
+sw_lane_gh() { cat "$(dirname "$CALLS")/view.json"; }
+head_check_guard() { jq -e 'length > 0 and all(.[]; .conclusion == "SUCCESS")' <<<"$1" >/dev/null; }
+`
+	for name, body := range map[string]string{
+		"state.json": state,
+		"EVENTS":     "2026-11-27T00:00:00Z\tworking\tstarted\treview t1\n",
+		"env.sh":     "export RUN=" + shq(dir) + "\n",
+	} {
+		writeRun(t, dir, name, body)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "reports/working.review.r1.md", "Outcome: done\nHEAD: abc123\n")
+	writeRun(t, skill, "swarm_nebula.sh", script)
+	writeRun(t, skill, "view.json", `{"headRefOid":"abc123","statusCheckRollup":[{"conclusion":"SUCCESS"}]}`)
+	return dir, skill, calls
+}
+
 // lane hold writes the skill's .hold-advance file with its reason, under any
 // other hold, once; a done lane is refused.
 func TestLaneHoldWritesHoldAdvance(t *testing.T) {

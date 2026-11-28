@@ -273,6 +273,6 @@ func adoptedDispatchers(cfg Config, st store.Store, client model.ModelClient) ad
 			Provider: "claude", Model: dispatcherModel, Effort: cfg.Models.Roles["dispatcher"].Effort,
 			ClaudeBin: cfg.ClaudeBin, LLMGatewayURL: cfg.LLMGatewayURL,
 			WorkDir: cfg.SessionWorkDir, AllowBuiltins: true,
-		}, Shadow: cfg.Shadow, IntentDir: cfg.AdoptOut}
+		}, Shadow: cfg.Shadow, IntentDir: cfg.AdoptOut, SkillDir: cfg.AdoptSkill}
 	}
 }

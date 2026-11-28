@@ -68,6 +68,7 @@ type ShellDispatcher struct {
 	Run       Run
 	Shadow    bool
 	IntentDir string
+	SkillDir  string
 
 	mu        sync.Mutex
 	workspace string
@@ -100,7 +101,11 @@ func (d *ShellDispatcher) Prepare() error {
 	}
 	// The prompt and the watcher use the skill the toolbox resolves for the
 	// live run, so a run without one fails here, not in a dead prompt path.
-	scripts, err := toolbox.SkillDir(context.Background(), os.Getenv("ORCA_SNL_DIR"), d.Run.Dir)
+	skill := d.SkillDir
+	if skill == "" {
+		skill = os.Getenv("ORCA_SNL_DIR")
+	}
+	scripts, err := toolbox.SkillDir(context.Background(), skill, d.Run.Dir)
 	if err != nil {
 		return err
 	}

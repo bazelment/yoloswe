@@ -195,6 +195,7 @@ type Config struct {
 	ReportDay           string             `json:"report_day,omitempty"`
 	DryRun              bool               `json:"dry_run,omitempty"`
 	AdoptDir            string             `json:"-"`
+	AdoptSkill          string             `json:"-"`
 	AdoptJSON           bool               `json:"-"`
 	AdoptDiff           bool               `json:"-"`
 	AdoptBinA           string             `json:"-"`
@@ -574,6 +575,7 @@ func parseFlags(cmdName string, args []string, errOut io.Writer) (Config, []stri
 	fs.StringVar(&cfg.ReportDay, "day", "", "Report day (YYYY-MM-DD)")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Print adoption moves without changing the run")
 	fs.StringVar(&cfg.AdoptDir, "dir", "", "Read an adoption dry-run from this copied run directory")
+	fs.StringVar(&cfg.AdoptSkill, "skill", "", "Adopted run's swarm skill directory or scripts directory")
 	fs.BoolVar(&cfg.Shadow, "shadow", false, "Run adopted controller and dispatcher in recording mode")
 	fs.BoolVar(&cfg.DecideAsOperator, "decide-as-operator", false, "In shadow mode, decide from the adopted snapshot without host-side decisions")
 	fs.DurationVar(&cfg.ShadowFor, "for", 0, "Shadow duration (for example 2h; 0 waits for SIGINT)")
@@ -624,6 +626,7 @@ func parseFlags(cmdName string, args []string, errOut io.Writer) (Config, []stri
 		// These adoption-only switches are intentionally command-line scoped;
 		// preserve them across the JSON merge so --dir remains authoritative.
 		cfg.AdoptDir = cliCfg.AdoptDir
+		cfg.AdoptSkill = cliCfg.AdoptSkill
 		cfg.Shadow = cliCfg.Shadow
 		cfg.DecideAsOperator = cliCfg.DecideAsOperator
 		cfg.ShadowFor = cliCfg.ShadowFor
