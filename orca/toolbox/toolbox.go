@@ -1351,11 +1351,12 @@ run=$RUN
 export RUN=$run
 . "$sw/swarm_nebula.sh"
 care='` + terminalCare + `'
-case "$op" in approval|accept-review-check|ready-check|merge-check)
+case "$op" in task|report-word|head-checks|lane-gh|state|check|approval|accept-review-check|ready-check|merge-check)
   # Read helpers may cache a repo slug or emit advisory events. Confine those
   # incidental writes to scratch, leaving every host and mirror file intact.
   preflight_run=$(mktemp -d); trap 'rm -rf "$preflight_run"' EXIT
   cp "$RUN/state.json" "$preflight_run/state.json"
+  [ ! -f "$RUN/EVENTS" ] || cp "$RUN/EVENTS" "$preflight_run/EVENTS"
   mkdir "$preflight_run/reports"
   report="reports/$lane.review.r$round.md"
   [ ! -f "$RUN/$report" ] || cp "$RUN/$report" "$preflight_run/$report"
