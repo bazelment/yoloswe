@@ -1373,6 +1373,35 @@ export RUN=$run
 . "$sw/swarm_nebula.sh"
 set -eo pipefail
 care='` + terminalCare + `'
+repo_slug=$(python3 - "$run/.repo-slug" "$run/state.json" <<'PYSLUG'
+import json, pathlib, re, sys
+pat = re.compile(r'^[^/\s]+/[^/\s]+$')
+for name in sys.argv[1:]:
+    try:
+        value = pathlib.Path(name).read_text().strip()
+    except OSError:
+        continue
+    if name.endswith('state.json'):
+        try:
+            value = json.loads(value).get('config', {}).get('repo', '')
+        except (TypeError, ValueError):
+            value = ''
+    if pat.fullmatch(value):
+        print(value)
+        break
+PYSLUG
+)
+gh_read() {
+  [ -n "$repo_slug" ] || { echo "repository slug unavailable for GitHub read" >&2; return 2; }
+  if type ghx >/dev/null 2>&1; then
+    GH_REPO="$repo_slug" ghx "$@"
+  elif type gh >/dev/null 2>&1; then
+    GH_REPO="$repo_slug" gh "$@"
+  else
+    echo "gh unavailable for GitHub read of $repo_slug" >&2
+    return 2
+  fi
+}
 case "$op" in task|report-word|head-checks|lane-gh|state|check|approval|accept-review-check|ready-check|merge-check)
   # Read helpers may cache a repo slug or emit advisory events. Confine those
   # incidental writes to scratch, leaving every host and mirror file intact.
@@ -1402,30 +1431,8 @@ case "$op" in
   sw_nb term screen "$tid" >"$scr" 2>/dev/null || : >"$scr"
   remote=unknown
   branch=$(sw_lane "$RUN" "$lane" branch 2>/dev/null) || branch=
-  repo_slug=$(python3 - "$RUN/.repo-slug" "$RUN/state.json" <<'PYSLUG'
-import json, pathlib, re, sys
-pat = re.compile(r'^[^/\s]+/[^/\s]+$')
-for name in sys.argv[1:]:
-    try:
-        value = pathlib.Path(name).read_text().strip()
-    except OSError:
-        continue
-    if name.endswith('state.json'):
-        try:
-            value = json.loads(value).get('config', {}).get('repo', '')
-        except (TypeError, ValueError):
-            value = ''
-    if pat.fullmatch(value):
-        print(value)
-        break
-PYSLUG
-  )
   if [ -n "$branch" ] && [ -n "$repo_slug" ]; then
-    if type ghx >/dev/null 2>&1; then
-      remote=$(GH_REPO="$repo_slug" ghx api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
-    elif type gh >/dev/null 2>&1; then
-      remote=$(GH_REPO="$repo_slug" gh api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
-    fi
+    remote=$(gh_read api "repos/{owner}/{repo}/git/ref/heads/$branch" --jq '.object.sha' 2>/dev/null) || remote=
     [ -n "$remote" ] || remote=unknown
   fi
   echo "terminal=$state remote=${remote:-unknown}"
@@ -1443,10 +1450,10 @@ PY
   ;;
  lane-gh)
   mapfile -d '' -t gh_args < <(python3 -c 'import json,sys; sys.stdout.write("\0".join(json.loads(sys.argv[1]))+"\0")' "$text")
-  sw_lane_gh "$RUN" "$lane" "${gh_args[@]}" ;;
+  gh_read "${gh_args[@]}" ;;
  approval|accept-review-check)
   pr=$(sw_lane "$RUN" "$lane" pr) || exit 2
-  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,statusCheckRollup) || exit 2
+  view=$(gh_read pr view "$pr" --json headRefOid,statusCheckRollup) || exit 2
   head=$(python3 - "$RUN/reports/$lane.review.r$round.md" "$op" "$view" <<'PYREVIEW'
 import json, pathlib, re, sys
 report, op, view = sys.argv[1:]
@@ -1480,7 +1487,7 @@ PYREVIEW
   echo "$head" ;;
  ready-check|merge-check)
   pr=$(sw_lane "$RUN" "$lane" pr) || exit 2
-  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,state,isDraft,statusCheckRollup) || exit 2
+  view=$(gh_read pr view "$pr" --json headRefOid,state,isDraft,statusCheckRollup) || exit 2
   live=$(jq -r '.headRefOid // empty' <<<"$view")
   [ -n "$live" ] || { echo "PR head is unreadable" >&2; exit 2; }
   [ -n "$text" ] && [ "$live" = "$text" ] || { echo "PR head $live does not match approved head $text" >&2; exit 3; }
@@ -1497,7 +1504,7 @@ PYREVIEW
  head-checks)
   pr=$(sw_lane "$RUN" "$lane" pr)
   head=$(sw_lane "$RUN" "$lane" pr_head)
-  view=$(sw_lane_gh "$RUN" "$lane" pr view "$pr" --json headRefOid,statusCheckRollup) || exit $?
+  view=$(gh_read pr view "$pr" --json headRefOid,statusCheckRollup) || exit $?
   live=$(jq -r '.headRefOid // empty' <<<"$view")
   [ -n "$head" ] && [ "$live" = "$head" ] || { echo "PR head $live does not match ledger head $head" >&2; exit 3; }
   # sw_pr also writes the ledger. Use its shared guard and discard advisory
