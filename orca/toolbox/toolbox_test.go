@@ -1309,7 +1309,7 @@ func TestNebulaSwarmWritesRefusedBeforeScriptCall(t *testing.T) {
 	for _, args := range [][]string{
 		{"note", "would write"}, {"ask", "would ask"},
 		{"lane", "start", "working"}, {"lane", "steer", "working", "go"}, {"lane", "stop", "working"}, {"lane", "hold", "working"},
-		{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"},
+		{"pr", "approve", "7"}, {"pr", "ready", "7"}, {"pr", "update", "7"}, {"pr", "merge", "7"}, {"pr", "rerun", "7"}, {"pr", "draft", "7"}, {"lane", "restart", "working", "codex", "gpt-6.1-sol"},
 	} {
 		if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not supported on nebula-swarm runs yet") {
 			t.Errorf("%v: %v", args, err)
@@ -1715,5 +1715,48 @@ func TestUnheldLaneMergesThroughSnlMerge(t *testing.T) {
 	}
 	if got := skillCalls(t, calls); strings.Contains(got, "pr_merge") {
 		t.Fatalf("unheld lane merged by hand: %q", got)
+	}
+}
+
+func TestStandingRuleIntentsRespectGates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, fields, command string }{
+		{"restart held", `,"hold":"owner"`, "lane"},
+		{"restart done", `,"merge_sha":"merged"`, "lane"},
+		{"draft done", `,"merge_sha":"merged"`, "pr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			writeRun(t, dir, "state.json", `{"tasks":[{"id":"working","status":"running","phase":"review","pr":7,"session_id":"s1","terminals":{"review":{"1":"t1"}}`+tc.fields+`}]}`)
+			args := []string{"lane", "restart", "working", "codex", "gpt-6.1-sol"}
+			if tc.command == "pr" {
+				args = []string{"pr", "draft", "7"}
+			}
+			intent := t.TempDir()
+			args = append(args, "--shadow", "--intent-dir", intent)
+			if _, err := run(t, dir, scripts, args...); !errors.Is(err, ErrRefused) {
+				t.Fatalf("%v: want refusal, got %v", args, err)
+			}
+			if raw, _ := os.ReadFile(filepath.Join(intent, "actions.jsonl")); len(raw) != 0 {
+				t.Fatalf("refused action recorded intent: %s", raw)
+			}
+			if got := skillCalls(t, calls); got != "" {
+				t.Fatalf("refused action called transport: %s", got)
+			}
+		})
+	}
+}
+
+func TestDraftUsesGuardedSkillAndRecordsOnce(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := fixture(t)
+	writeRun(t, scripts, "swarm_nebula_lanes.sh", skillStub+"\nsnl_lane_gh() { log gh \"$@\"; }\n")
+	for range 2 {
+		if _, err := run(t, dir, scripts, "pr", "draft", "7", "--action-key", "draft-7"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := skillCalls(t, calls); strings.Count(got, "gh working pr ready 7 --undo\n") != 1 {
+		t.Fatalf("draft transport calls = %q", got)
 	}
 }
