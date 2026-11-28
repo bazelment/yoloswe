@@ -1093,7 +1093,7 @@ func TestNebulaSwarmLaneGHFlags(t *testing.T) {
 	if err := Run(t.Context(), args, &out); err != nil || !strings.Contains(out.String(), `"headRefOid":"abc123"`) {
 		t.Fatalf("out=%q err=%v", out.String(), err)
 	}
-	if got := skillCalls(t, calls); !strings.Contains(got, "READ pr view 7 --json headRefOid") {
+	if got := skillCalls(t, calls); !strings.Contains(got, "GH_REPO=owner/repo pr view 7 --json headRefOid") {
 		t.Fatalf("forwarded args: %s", got)
 	}
 	if err := os.Remove(calls); err != nil {
@@ -1105,6 +1105,111 @@ func TestNebulaSwarmLaneGHFlags(t *testing.T) {
 	}
 	if got := skillCalls(t, calls); got != "" {
 		t.Fatalf("write reached skill: %s", got)
+	}
+}
+
+func TestNebulaSwarmLaneGHUsesRunSlugWithoutLaneExec(t *testing.T) {
+	t.Parallel()
+	for name, cached := range map[string]string{
+		"cache": "cached-owner/cached-repo\n",
+		"state": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			if cached != "" {
+				writeRun(t, dir, ".repo-slug", cached)
+			}
+			f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.WriteString(`sw_lane_gh() { echo "sw_lane_gh $*" >> "$CALLS"; sw_lane_exec "$@"; }
+sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; sw_nb code exec "$@"; }
+`)
+			if closeErr := f.Close(); err != nil || closeErr != nil {
+				t.Fatalf("append skill stub: %v %v", err, closeErr)
+			}
+			out, err := run(t, dir, scripts, "lane-gh", "working", "pr", "diff", "7", "--name-only")
+			if err != nil || out != "file.go\n" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			wantRepo := "owner/repo"
+			if cached != "" {
+				wantRepo = strings.TrimSpace(cached)
+			}
+			got := skillCalls(t, calls)
+			if !strings.Contains(got, "GH_REPO="+wantRepo+" pr diff 7 --name-only") || strings.Contains(got, "sw_lane_gh") || strings.Contains(got, "code exec") || strings.Contains(got, "sw_lane_exec") {
+				t.Fatalf("calls=%q", got)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmGitHubReadsNeverExecInLane(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"head-checks", []string{"head-checks", "working"}},
+		{"ready-check", []string{"pr", "ready", "7", "--shadow"}},
+		{"merge-check", []string{"pr", "merge", "7", "--shadow"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, scripts, calls := nebulaFixture(t)
+			intent := t.TempDir()
+			if tc.name != "head-checks" {
+				raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRun(t, dir, "state.json", strings.Replace(string(raw), `"pr_head":"abc123"`, `"pr_head":"abc123","approval_sha":"abc123"`, 1))
+			}
+			f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.WriteString(`sw_lane_gh() { echo "sw_lane_gh $*" >> "$CALLS"; sw_lane_exec "$@"; }
+sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; sw_nb code exec "$@"; }
+`)
+			if closeErr := f.Close(); err != nil || closeErr != nil {
+				t.Fatalf("append skill stub: %v %v", err, closeErr)
+			}
+			args := append(tc.args, "--intent-dir", intent)
+			if _, err := run(t, dir, scripts, args...); err != nil {
+				t.Fatalf("args=%v err=%v", tc.args, err)
+			}
+			got := skillCalls(t, calls)
+			if strings.Contains(got, "sw_lane_gh") || strings.Contains(got, "code exec") || strings.Contains(got, "sw_lane_exec") {
+				t.Fatalf("calls=%q", got)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmLaneGHWithoutSlugRefusesWithoutExec(t *testing.T) {
+	t.Parallel()
+	dir, scripts, calls := nebulaFixture(t)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "state.json", strings.Replace(string(raw), `"repo":"owner/repo"`, `"repo":"not-a-slug"`, 1))
+	f, err := os.OpenFile(filepath.Join(scripts, "swarm_nebula.sh"), os.O_APPEND|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`sw_lane_gh() { echo "sw_lane_gh $*" >> "$CALLS"; sw_lane_exec "$@"; }
+sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; sw_nb code exec "$@"; }
+`)
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatalf("append skill stub: %v %v", err, closeErr)
+	}
+	if _, err := run(t, dir, scripts, "lane-gh", "working", "pr", "diff", "7", "--name-only"); err == nil || !strings.Contains(err.Error(), "repository slug unavailable for GitHub read") {
+		t.Fatalf("err=%v", err)
+	}
+	if got := skillCalls(t, calls); strings.Contains(got, "sw_lane_gh") || strings.Contains(got, "code exec") || strings.Contains(got, "sw_lane_exec") {
+		t.Fatalf("calls=%q", got)
 	}
 }
 
@@ -1351,7 +1456,7 @@ sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; return 99; }
 sw_lane() { /usr/bin/env python3 -c 'import json,sys
 s=json.load(open(sys.argv[1]+"/state.json")); t=next(x for x in s["tasks"] if x["id"]==sys.argv[2]); print(t.get(sys.argv[3], ""))' "$1" "$2" "$3"; }
 sw_lane_gh() { echo cached-slug > "$1/.repo-slug"; shift 2; if [ "$1" = api ]; then echo "READ $*" >> "$CALLS"; echo abc123; return 0; fi; case "$1 $2" in "pr view") echo "READ $*" >> "$CALLS" ;; *) echo "WRITE $*" >> "$CALLS"; return 99 ;; esac; cat "$(dirname "$CALLS")/view.json"; }
-ghx() { if [ "$1" = api ]; then echo "READ $*" >> "$CALLS"; echo abc123; return 0; fi; return 1; }
+ghx() { echo "GH_REPO=${GH_REPO:-} $*" >> "$CALLS"; if [ "$1" = api ]; then echo abc123; return 0; fi; if [ "$1 $2" = "pr view" ]; then cat "$(dirname "$CALLS")/view.json"; return 0; fi; if [ "$1 $2" = "pr diff" ]; then echo file.go; return 0; fi; return 1; }
 sw_pr() { echo WRITE sw_pr >> "$CALLS"; return 99; }
 sw_verdict() { echo WRITE sw_verdict >> "$CALLS"; return 99; }
 sw_merge() { echo WRITE sw_merge >> "$CALLS"; return 99; }
