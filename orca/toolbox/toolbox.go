@@ -1374,31 +1374,93 @@ func skill(ctx context.Context, o options, op string, t *task, text string) (str
 // writes are rejected by Run before this helper can be reached.
 const nebulaSkillOps = `sw=$1; RUN=$2; op=$3; lane=$4; sid=$5; tid=$6; text=$7; phase=$8; round=$9
 run=$RUN
-[ ! -r "$RUN/env.sh" ] || . "$RUN/env.sh"
+# Only import repository identity from this run. In particular, do not let
+# SNL_GH_REPO/SNL_REPO_ID inherited from another run become this run's slug.
+run_repo_slug=; run_repo_id=
+unset SNL_GH_REPO SNL_REPO_URL SNL_REPO_ID NEBULA_REPO_ID
+[ ! -r "$run/env.sh" ] || . "$run/env.sh"
+run_repo_slug=${SNL_GH_REPO:-${SNL_REPO_URL:-}}
+run_repo_id=${SNL_REPO_ID:-${NEBULA_REPO_ID:-}}
 export RUN=$run
 . "$sw/swarm_nebula.sh"
 set -eo pipefail
 care='` + terminalCare + `'
-repo_slug=$(python3 - "$run/.repo-slug" "$run/state.json" <<'PYSLUG'
+repo_slug=$(python3 - "$run/.repo-slug" "$run/state.json" "$run_repo_slug" <<'PYSLUG'
 import json, pathlib, re, sys
 pat = re.compile(r'^[^/\s]+/[^/\s]+$')
-for name in sys.argv[1:]:
-    try:
-        value = pathlib.Path(name).read_text().strip()
-    except OSError:
-        continue
-    if name.endswith('state.json'):
-        try:
-            value = json.loads(value).get('config', {}).get('repo', '')
-        except (TypeError, ValueError):
-            value = ''
+def slug(value):
+    value = str(value or '').strip().strip("\\\"'")
     if pat.fullmatch(value):
-        print(value)
+        return value
+    value = value.split('?', 1)[0].split('#', 1)[0].rstrip('/')
+    value = value.removesuffix('.git')
+    if '/' in value and (value.startswith(('http://', 'https://', 'ssh://')) or ':' in value):
+        value = value.rsplit('/', 2)[-2:]
+        value = '/'.join(value)
+    return value if pat.fullmatch(value) else ''
+for name in sys.argv[1:]:
+    if name.startswith('/') and name.endswith('state.json'):
+        try:
+            value = json.loads(pathlib.Path(name).read_text()).get('config', {}).get('repo', '')
+        except (OSError, TypeError, ValueError):
+            value = ''
+    elif name.startswith('/'):
+        try:
+            value = pathlib.Path(name).read_text()
+        except OSError:
+            value = ''
+    else:
+        value = name
+    if found := slug(value):
+        print(found)
         break
 PYSLUG
 )
+repo_id=$(python3 - "$run/state.json" "$run_repo_id" <<'PYID'
+import json, pathlib, sys
+for name in sys.argv[1:]:
+    if name.startswith('/') and name.endswith('state.json'):
+        try:
+            value = json.loads(pathlib.Path(name).read_text()).get('config', {}).get('repo', '')
+        except (OSError, TypeError, ValueError):
+            value = ''
+    else:
+        value = name
+    value = str(value or '').strip().strip("\\\"'")
+    if value and '/' not in value and ':' not in value and not any(c.isspace() for c in value):
+        print(value)
+        break
+PYID
+)
+repo_attempts="$run/.repo-slug, $run/state.json config.repo, $run/env.sh SNL_GH_REPO/SNL_REPO_URL"
+if [ -z "$repo_slug" ] && [ -n "$repo_id" ]; then
+  repo_attempts="$repo_attempts, nebula repo list for config.repo id $repo_id"
+  if type nebula >/dev/null 2>&1; then
+    repo_listing=$(nebula repo list 2>/dev/null || :)
+    repo_slug=$(python3 - "$repo_id" "$repo_listing" <<'PYREPO'
+import json, re, sys
+try:
+    data = json.loads(sys.argv[2])
+except (TypeError, ValueError):
+    data = {}
+want = sys.argv[1]
+for repo in data.get('repositories', []):
+    if repo.get('id') != want:
+        continue
+    value = repo.get('fullName') or repo.get('cloneUrl') or repo.get('gitUrl') or ''
+    value = re.sub(r'\.git$', '', str(value).strip()).rstrip('/')
+    if '/' in value:
+        value = value.rsplit('/', 2)[-2:]
+        value = '/'.join(value)
+    if re.fullmatch(r'[^/\\s]+/[^/\\s]+', value):
+        print(value)
+        break
+PYREPO
+    )
+  fi
+fi
 gh_read() {
-  [ -n "$repo_slug" ] || { echo "repository slug unavailable for GitHub read" >&2; return 2; }
+  [ -n "$repo_slug" ] || { echo "repository slug unavailable for GitHub read (tried $repo_attempts)" >&2; return 2; }
   if type ghx >/dev/null 2>&1; then
     GH_REPO="$repo_slug" ghx "$@"
   elif type gh >/dev/null 2>&1; then
