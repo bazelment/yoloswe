@@ -1265,7 +1265,7 @@ func TestNebulaSwarmRepoIDResolvesRunSlugForAllGitHubReads(t *testing.T) {
 	}
 	writeRun(t, dir, "state.json", strings.Replace(string(raw), `"repo":"owner/repo"`, `"repo":"repo-id-95fc4798"`, 1))
 	bin := t.TempDir()
-	writeRun(t, bin, "nebula", "#!/bin/sh\n[ \"$1 $2\" = \"repo list\" ] || exit 2\nprintf '%s\\n' '{\"repositories\":[{\"id\":\"repo-id-95fc4798\",\"fullName\":\"owner/repo\"}]}'\n")
+	writeRun(t, bin, "nebula", "#!/bin/sh\n[ \"$1 $2\" = \"repo list\" ] || exit 2\nprintf '%s\\n' '{\"repositories\":[{\"id\":\"repo-id-95fc4798\",\"fullName\":\"owner/swarm-repo\"}]}'\n")
 	if err := os.Chmod(filepath.Join(bin, "nebula"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1291,7 +1291,7 @@ func TestNebulaSwarmRepoIDResolvesRunSlugForAllGitHubReads(t *testing.T) {
 			if _, err := run(t, dir, skill, tc.args...); err != nil {
 				t.Fatal(err)
 			}
-			if got := skillCalls(t, calls); !strings.Contains(got, "GH_REPO=owner/repo") {
+			if got := skillCalls(t, calls); !strings.Contains(got, "GH_REPO=owner/swarm-repo") {
 				t.Fatalf("calls=%q", got)
 			}
 		})

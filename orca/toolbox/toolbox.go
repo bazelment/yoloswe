@@ -1452,7 +1452,7 @@ for repo in data.get('repositories', []):
     if '/' in value:
         value = value.rsplit('/', 2)[-2:]
         value = '/'.join(value)
-    if re.fullmatch(r'[^/\\s]+/[^/\\s]+', value):
+    if re.fullmatch(r'[^/\s]+/[^/\s]+', value):
         print(value)
         break
 PYREPO
