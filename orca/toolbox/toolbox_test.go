@@ -1257,6 +1257,69 @@ sw_lane_exec() { echo "sw_lane_exec $*" >> "$CALLS"; sw_nb code exec "$@"; }
 	}
 }
 
+func TestNebulaSwarmRepoIDResolvesRunSlugForAllGitHubReads(t *testing.T) {
+	dir, skill, calls := nebulaFixture(t)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "state.json", strings.Replace(string(raw), `"repo":"owner/repo"`, `"repo":"repo-id-95fc4798"`, 1))
+	bin := t.TempDir()
+	writeRun(t, bin, "nebula", "#!/bin/sh\n[ \"$1 $2\" = \"repo list\" ] || exit 2\nprintf '%s\\n' '{\"repositories\":[{\"id\":\"repo-id-95fc4798\",\"fullName\":\"owner/swarm-repo\"}]}'\n")
+	if err := os.Chmod(filepath.Join(bin, "nebula"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SNL_GH_REPO", "unrelated/run")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "approve", args: []string{"pr", "approve", "7", "--shadow", "--intent-dir", t.TempDir()}},
+		{name: "ready", args: []string{"pr", "ready", "7", "--shadow", "--intent-dir", t.TempDir()}},
+		{name: "lane-gh", args: []string{"lane-gh", "working", "pr", "diff", "7", "--name-only"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name != "lane-gh" {
+				raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRun(t, dir, "state.json", strings.Replace(string(raw), `"pr_head":"abc123"`, `"pr_head":"abc123","approval_sha":"abc123"`, 1))
+			}
+			if _, err := run(t, dir, skill, tc.args...); err != nil {
+				t.Fatal(err)
+			}
+			if got := skillCalls(t, calls); !strings.Contains(got, "GH_REPO=owner/swarm-repo") {
+				t.Fatalf("calls=%q", got)
+			}
+		})
+	}
+}
+
+func TestNebulaSwarmRepoIDWithoutResolutionNamesSources(t *testing.T) {
+	dir, skill, _ := nebulaFixture(t)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRun(t, dir, "state.json", strings.Replace(string(raw), `"repo":"owner/repo"`, `"repo":"repo-id-missing"`, 1))
+	bin := t.TempDir()
+	writeRun(t, bin, "nebula", "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(filepath.Join(bin, "nebula"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := run(t, dir, skill, "lane-gh", "working", "pr", "diff", "7", "--name-only"); err == nil ||
+		!strings.Contains(err.Error(), "repository slug unavailable for GitHub read") ||
+		!strings.Contains(err.Error(), filepath.Join(dir, ".repo-slug")) ||
+		!strings.Contains(err.Error(), "config.repo") ||
+		!strings.Contains(err.Error(), "nebula repo list") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestNebulaSwarmShadowReads(t *testing.T) {
 	t.Parallel()
 	dir, scripts, _ := nebulaFixture(t)
